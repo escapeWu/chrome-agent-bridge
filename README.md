@@ -204,6 +204,40 @@ Several profiles inside one Chrome share a manifest and need no extra flag. Host
 
 For a browser on another machine, run `npm run start:http` there: one URL then reaches every browser on that machine through the same `browser` argument. Without it, a remote client sees a single endpoint (see below).
 
+### Launching Chrome profiles (macOS & Linux)
+
+Even when no Chrome window is open, the MCP server can discover installed Chrome profiles from Chrome's `Local State` (default macOS/Linux user-data-dir plus any `--user-data-dir` registered via `install-host` or `~/.chrome-agent-bridge/profiles.json`) and launch a specific profile on demand:
+
+```text
+browser_list_profiles                                → [{ profileDirectory: "Default", name, hasBridgeExtension, running, instanceId, label }, …]
+browser_launch_profile { profile: "Profile 1" }      → launches Chrome with --profile-directory and waits for extension connection
+browser_launch_profile { profile: "Work", url: "…" } → idempotent if already running; opens tab when url is provided
+```
+
+Set `CHROME_AGENT_BRIDGE_CHROME_BIN` (or `chromeBinary` in `~/.chrome-agent-bridge/profiles.json`) to override Chrome/Chromium binary detection. On Linux, launching Chrome requires a GUI display (`DISPLAY` or `WAYLAND_DISPLAY`).
+
+### MCP tool groups
+
+Tools are organized into 6 functional groups so clients can expose only the capability surface they need (default: `all`):
+
+- `browser`: everyday browser control, tabs, page interaction, and profile/instance lifecycle (15 tools)
+- `network`: sanitized network monitoring plus Raw CDP response-body, HAR, auth, and interception tools (8 tools)
+- `cdp-debug`: Raw CDP transport, debugger leases, breakpoints, stepping, and blackboxing (26 tools)
+- `js-reverse`: script collection, Webpack enumeration, source maps, JS deobfuscation, AST transforms, and crypto/security analysis (27 tools)
+- `proto-wasm`: local binary, Protobuf, HTTP/2, gRPC, protocol inference, and WASM analysis (19 tools)
+- `perf`: performance metrics, coverage, heap snapshots, traces, CPU/heap profilers, and console exceptions (7 tools)
+
+Aliases: `all` (`*`), `basic` (`ordinary` → `browser`), `reverse` (`network,cdp-debug,js-reverse,proto-wasm`).
+
+Configure via environment variable, stdio CLI flag, or per-request HTTP query:
+
+```bash
+CHROME_AGENT_BRIDGE_TOOL_GROUPS=browser,network npm start
+node mcp/server.mjs --groups browser
+# URL MCP per-request override:
+# POST http://127.0.0.1:43118/mcp?groups=browser
+```
+
 ### Optional LAN access
 
 The native host binds `127.0.0.1` by default. An operator can additionally bind one or more explicit local addresses so a client on another machine (or a container/host pair) can reach the same authenticated RPC endpoint. The bearer token is still required for every request.

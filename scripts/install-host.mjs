@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { bridgeDirectory, EXTENSION_ID, HOST_NAME, isValidHost, parseHostList } from "../lib/config.mjs";
+import { registerUserDataDirs } from "../lib/profile-launcher.mjs";
 
 function parseArgs(argv) {
   const result = { dryRun: false, extensionId: EXTENSION_ID, bindHosts: null, port: null, userDataDirs: [] };
@@ -100,6 +101,9 @@ if (args.dryRun) {
     await fs.mkdir(path.dirname(destination), { recursive: true });
     await fs.writeFile(destination, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
     process.stdout.write(`Installed native host manifest: ${destination}\n`);
+  }
+  if (args.userDataDirs.length > 0) {
+    await registerUserDataDirs(args.userDataDirs);
   }
   process.stdout.write("Reload the Chrome extension to connect.\n");
   if (args.bindHosts) {

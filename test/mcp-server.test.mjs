@@ -59,7 +59,9 @@ test("MCP server exposes the browser and analysis tool surface", async (context)
       "browser_debugger_renew",
       "browser_debugger_sessions",
       "browser_fill",
+      "browser_launch_profile",
       "browser_list_instances",
+      "browser_list_profiles",
       "browser_list_tabs",
       "browser_navigate",
       "browser_network_poll",
@@ -188,4 +190,45 @@ test("MCP server exposes the browser and analysis tool surface", async (context)
   });
   assert.equal(authWithoutConfirmation.isError, true);
   assert.match(authWithoutConfirmation.content[0].text, /confirmation_required/);
+});
+
+test("MCP server filters exposed tools by --groups flag", async (context) => {
+  const bridgeDir = await fs.mkdtemp(path.join(os.tmpdir(), "chrome-agent-bridge-groups-"));
+  context.after(() => fs.rm(bridgeDir, { recursive: true, force: true }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(root, "mcp", "server.mjs"), "--groups", "browser"],
+    cwd: root,
+    env: {
+      PATH: process.env.PATH || "",
+      CHROME_AGENT_BRIDGE_DIR: bridgeDir,
+    },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "chrome-agent-bridge-groups-test", version: "1.0.0" });
+  context.after(() => client.close());
+  await client.connect(transport);
+
+  const { tools } = await client.listTools();
+  assert.deepEqual(
+    tools.map((tool) => tool.name).sort(),
+    [
+      "browser_act",
+      "browser_activate_tab",
+      "browser_click",
+      "browser_close_tab",
+      "browser_fill",
+      "browser_launch_profile",
+      "browser_list_instances",
+      "browser_list_profiles",
+      "browser_list_tabs",
+      "browser_navigate",
+      "browser_open_tab",
+      "browser_screenshot",
+      "browser_snapshot",
+      "browser_status",
+      "browser_watch_events",
+    ],
+  );
 });

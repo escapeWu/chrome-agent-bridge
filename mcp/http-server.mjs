@@ -12,6 +12,8 @@
  *   CHROME_AGENT_BRIDGE_MCP_PORT   bind port           (default 43118)
  *   CHROME_AGENT_BRIDGE_MCP_PATH   endpoint path       (default /mcp)
  *   CHROME_AGENT_BRIDGE_MCP_TOKEN  optional fixed bearer token override
+ *   CHROME_AGENT_BRIDGE_TOOL_GROUPS comma-separated tool groups (default all;
+ *                                  can be overridden per request via ?groups=...)
  *
  * Token: by default there is ONE token, the bridge token in auth.json (shown in
  * the extension popup). It is read on every request, so Renew in the popup takes
@@ -31,6 +33,7 @@ import {
   isWildcardHost,
   parseHostList,
 } from "../lib/config.mjs";
+import { resolveToolGroups } from "../lib/tool-groups.mjs";
 import { createBridgeServer } from "./create-server.mjs";
 
 // Node 18 has no global `crypto`, which the SDK's Streamable HTTP transport uses.
@@ -133,13 +136,24 @@ function sendJson(response, statusCode, payload) {
 const hosts = resolveHosts();
 const port = resolvePort();
 const endpointPath = resolvePath();
+const defaultToolGroups = resolveToolGroups(process.env.CHROME_AGENT_BRIDGE_TOOL_GROUPS);
 // Fail at startup (and create auth.json on first run) rather than on a request.
 await currentToken();
 
-async function handleMcp(request, response) {
+async function handleMcp(request, response, url) {
+  let toolGroups;
+  try {
+    const queryGroups = url.searchParams.get("groups");
+    toolGroups = queryGroups != null && queryGroups.trim() !== ""
+      ? resolveToolGroups(queryGroups)
+      : defaultToolGroups;
+  } catch (error) {
+    sendJson(response, 400, { error: { code: error?.code || "invalid_tool_group", message: error.message } });
+    return;
+  }
   // Stateless Streamable HTTP: one transport + server per request. The browser
   // bridge is itself stateless, so no session affinity is required.
-  const server = createBridgeServer();
+  const server = createBridgeServer({ toolGroups: [...toolGroups] });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   response.on("close", () => {
     void transport.close();
@@ -190,7 +204,7 @@ async function requestHandler(request, response) {
   }
 
   if (request.method === "POST") {
-    await handleMcp(request, response);
+    await handleMcp(request, response, url);
     return;
   }
 

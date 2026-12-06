@@ -115,6 +115,34 @@ test("URL MCP exposes the same tools behind a bearer token", async (context) => 
 
   const notFound = await fetch(`${url}/nope`);
   assert.equal(notFound.status, 404);
+
+  const browserOnly = await fetch(`${url}/mcp?groups=browser`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+  });
+  assert.equal(browserOnly.status, 200);
+  const browserTools = parseSse(await browserOnly.text()).result.tools.map((tool) => tool.name);
+  assert.ok(browserTools.includes("browser_launch_profile"));
+  assert.ok(browserTools.includes("browser_list_profiles"));
+  assert.equal(browserTools.includes("understand_code"), false);
+  assert.equal(browserTools.length, 15);
+
+  const badGroup = await fetch(`${url}/mcp?groups=nonexistent`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+  });
+  assert.equal(badGroup.status, 400);
+  assert.equal((await badGroup.json()).error.code, "invalid_tool_group");
 });
 
 async function startHttp(context, extraEnv) {

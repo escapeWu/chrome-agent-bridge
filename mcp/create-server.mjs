@@ -1,7 +1,10 @@
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { VERSION } from "../lib/version.mjs";
 import { BridgeOfflineError, callBridge, callInstance, listBrowserInstances } from "../lib/bridge-client.mjs";
+import { launchChromeProfile, listChromeProfiles } from "../lib/profile-launcher.mjs";
+import { groupForTool, resolveToolGroups } from "../lib/tool-groups.mjs";
 import { clearCdpAnalysisSession, registerCdpAnalysisTools } from "./register-cdp-analysis-tools.mjs";
 import { registerLocalAnalysisTools } from "./register-local-analysis-tools.mjs";
 
@@ -40,7 +43,8 @@ const browserSelector = z
     "Which connected Chrome to use: an instanceId or label from browser_list_instances. Required when more than one browser is connected; session-based tools infer it from their sessionId.",
   );
 
-export function createBridgeServer() {
+export function createBridgeServer(options = {}) {
+  const enabledGroups = resolveToolGroups(options.toolGroups ?? process.env.CHROME_AGENT_BRIDGE_TOOL_GROUPS);
   const server = new McpServer({
     name: "chrome-agent-bridge",
     version: VERSION,
@@ -65,10 +69,17 @@ export function createBridgeServer() {
               code,
               message: error instanceof Error ? error.message : String(error),
               ...(Array.isArray(error?.instances) ? { instances: error.instances } : {}),
+              ...(Array.isArray(error?.profiles) ? { profiles: error.profiles } : {}),
               ...(error?.details && typeof error.details === "object" ? { details: error.details } : {}),
               recovery:
                 code === "browser_ambiguous" || code === "browser_not_found"
                   ? "Call browser_list_instances, then retry with the browser parameter set to an instanceId or label."
+                  : code === "profile_ambiguous" || code === "profile_not_found"
+                  ? "Call browser_list_profiles, then retry browser_launch_profile with a unique profileDirectory, instanceId, or userDataDir."
+                  : code === "chrome_not_found"
+                  ? "Install Google Chrome/Chromium or set CHROME_AGENT_BRIDGE_CHROME_BIN to the executable path."
+                  : code === "display_unavailable"
+                  ? "Start an X11/Wayland desktop session or Xvfb and set DISPLAY or WAYLAND_DISPLAY before launching Chrome on Linux."
                   : code === "debugger_target_busy"
                   ? "Another session holds this tab; details.occupant says who. If it is yours, pass its session ID. Otherwise retry after details.retryAfterMs: an idle, expired lease is taken over automatically. Use browser_debugger_recover only with user approval."
                   : code === "debugger_session_mismatch"
@@ -88,6 +99,11 @@ export function createBridgeServer() {
   }
 
   function tool(name, config, handler) {
+    const group = groupForTool(name);
+    if (!group) {
+      throw new Error(`Tool "${name}" is not assigned to any tool group in lib/tool-groups.mjs`);
+    }
+    if (!enabledGroups.has(group)) return;
     const registered = BROWSER_BOUND_TOOLS.has(name)
       ? { ...config, inputSchema: { ...config.inputSchema, browser: browserSelector } }
       : config;
@@ -146,6 +162,73 @@ export function createBridgeServer() {
       );
       return asText({ instances: rows });
     },
+  );
+
+  tool(
+    "browser_list_profiles",
+    {
+      title: "List Chrome profiles",
+      description:
+        "List all discovered Chrome profiles on this machine (including offline profiles when no Chrome is open), with profileDirectory, display name, bridge extension status, running state, and bound instanceId/label. Call this before browser_launch_profile.",
+      inputSchema: {
+        userDataDir: z
+          .string()
+          .min(1)
+          .max(1_000)
+          .optional()
+          .describe("Optional Chrome user-data-dir path filter."),
+      },
+    },
+    async (input) => {
+      const profiles = await listChromeProfiles();
+      const targetDir = input.userDataDir ? path.resolve(input.userDataDir) : null;
+      const filtered = targetDir
+        ? profiles.filter((item) => path.resolve(item.userDataDir) === targetDir)
+        : profiles;
+      return asText({ profiles: filtered });
+    },
+  );
+
+  tool(
+    "browser_launch_profile",
+    {
+      title: "Launch Chrome profile",
+      description:
+        "Launch a Chrome profile on macOS or Linux (even when no Chrome instance is currently running) and optionally wait for its Chrome Agent Bridge extension to connect. Pass a profileDirectory (such as 'Default' or 'Profile 1'), Chrome profile name, bridge label, or instanceId from browser_list_profiles.",
+      inputSchema: {
+        profile: z
+          .string()
+          .min(1)
+          .max(200)
+          .describe("Target profile selector: profileDirectory, Chrome display name, bridge label, instanceId, or account email."),
+        userDataDir: z
+          .string()
+          .min(1)
+          .max(1_000)
+          .optional()
+          .describe("Optional Chrome user-data-dir when disambiguating across multiple user data directories."),
+        url: z
+          .string()
+          .url()
+          .or(z.literal("about:blank"))
+          .optional()
+          .describe("Optional initial URL to open in the launched profile."),
+        waitForConnection: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Wait for the profile's Chrome Agent Bridge extension to connect and register."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(500)
+          .max(60_000)
+          .optional()
+          .default(15_000)
+          .describe("Maximum time in milliseconds to wait for bridge connection."),
+      },
+    },
+    async (input) => asText(await launchChromeProfile(input)),
   );
 
   tool(
