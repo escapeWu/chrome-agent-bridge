@@ -11,6 +11,7 @@ import {
   listChromeProfiles,
   readProfileStore,
   registerUserDataDirs,
+  resolveSpawnInvocation,
   selectProfile,
 } from "../lib/profile-launcher.mjs";
 import { resolveToolGroups, TOOL_GROUPS } from "../lib/tool-groups.mjs";
@@ -283,5 +284,42 @@ test("launchChromeProfile enforces Linux display check and passes --user-data-di
   assert.deepEqual(
     buildChromeLaunchArgs({ profileDirectory: "Default", userDataDir: "/x", isDefaultUserDataDir: true }),
     ["--profile-directory=Default"],
+  );
+
+  // Verify macOS LaunchServices routing: open -a for cold default start,
+  // open -na for custom user-data-dir, and direct binary IPC when already running.
+  const macAppBin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  assert.deepEqual(
+    resolveSpawnInvocation(macAppBin, ["--profile-directory=Default"], {
+      platform: "darwin",
+      isDefaultUserDataDir: true,
+      chromeAlreadyRunning: false,
+    }),
+    {
+      command: "/usr/bin/open",
+      args: ["-a", "/Applications/Google Chrome.app", "--args", "--profile-directory=Default"],
+    },
+  );
+  assert.deepEqual(
+    resolveSpawnInvocation(macAppBin, ["--profile-directory=Profile 1"], {
+      platform: "darwin",
+      isDefaultUserDataDir: true,
+      chromeAlreadyRunning: true,
+    }),
+    {
+      command: macAppBin,
+      args: ["--profile-directory=Profile 1"],
+    },
+  );
+  assert.deepEqual(
+    resolveSpawnInvocation(macAppBin, ["--profile-directory=Default", "--user-data-dir=/tmp/work"], {
+      platform: "darwin",
+      isDefaultUserDataDir: false,
+      chromeAlreadyRunning: true,
+    }),
+    {
+      command: "/usr/bin/open",
+      args: ["-na", "/Applications/Google Chrome.app", "--args", "--profile-directory=Default", "--user-data-dir=/tmp/work"],
+    },
   );
 });
