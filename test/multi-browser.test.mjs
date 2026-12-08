@@ -204,7 +204,7 @@ test("nested debugger session IDs and busy details carry the owning browser", as
     assert.equal(home.calls.length, 0);
 
     // Credential fields route by their prefix and conflict with another browser.
-    await callBridge("page.act", { tabId: 99, kind: "press", debuggerSessionId: "inst_homehomehome~raw_h" });
+    await callBridge("ax.action", { tabId: 99, action: { kind: "press_key", key: "Enter" }, debuggerSessionId: "inst_homehomehome~raw_h" });
     assert.equal(home.calls.at(-1).params.debuggerSessionId, "raw_h");
     await callBridge("debugger.recover", { tabId: 99, expectedSessionId: "inst_homehomehome~raw_h" });
     assert.equal(home.calls.at(-1).params.expectedSessionId, "raw_h");
@@ -373,6 +373,11 @@ test("MCP tools list browsers and refuse to guess between them", async (context)
   const { tools } = await client.listTools();
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   assert.ok(byName.browser_status.inputSchema.properties.browser);
+  assert.ok(byName.browser_js_execute.inputSchema.properties.browser);
+  assert.ok(byName.browser_js_reset.inputSchema.properties.browser);
+  assert.ok(byName.browser_ax_state.inputSchema.properties.browser);
+  assert.ok(byName.browser_ax_action.inputSchema.properties.browser);
+  assert.ok(byName.browser_end_turn.inputSchema.properties.browser);
   assert.ok(byName.browser_cdp_attach.inputSchema.properties.browser);
   assert.equal(byName.browser_cdp_send.inputSchema.properties.browser, undefined);
   assert.equal(byName.binary_decode.inputSchema.properties.browser, undefined);

@@ -1,9 +1,23 @@
 import { handleTimezoneMessage, syncTimezone } from "./timezone.js";
+import { CdpManager } from "./engine/cdp-manager.js";
+import { AxEngine } from "./engine/ax-engine.js";
+import { captureTabScreenshot } from "./engine/screenshot-engine.js";
+import { LocatorEngine } from "./engine/locator-engine.js";
+import { ActionEngine } from "./engine/action-engine.js";
+import { OverlayController } from "./engine/overlay-controller.js";
+import {
+  KERNEL_COMMAND_TYPE,
+  KERNEL_MESSAGE_TYPES,
+  isKernelResponse,
+} from "./kernel/protocol.js";
 
 const HOST_NAME = "com.escape_wu.chrome_agent_bridge";
-const MAX_SNAPSHOT_CHARS = 50_000;
 const AUTH_REQUEST_TIMEOUT_MS = 5_000;
 const CDP_PROTOCOL_VERSION = "1.3";
+const DEFAULT_KERNEL_TIMEOUT_MS = 60_000;
+const MAX_KERNEL_TIMEOUT_MS = 115_000;
+const MAX_KERNEL_SCRIPT_CHARS = 200_000;
+const OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 const DEFAULT_NETWORK_MAX_EVENTS = 500;
 const DEFAULT_NETWORK_MAX_BYTES = 1_000_000;
 const MAX_NETWORK_EVENTS = 1_000;
@@ -32,6 +46,8 @@ let instanceLoad = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 1_000;
 let nextAuthRequestId = 1;
+let nextKernelRequestId = 1;
+let offscreenCreating = null;
 const createdTabIds = new Set();
 const pendingAuthRequests = new Map();
 const networkSessions = new Map();
@@ -39,11 +55,16 @@ const networkSessionByTabId = new Map();
 const rawSessions = new Map();
 const rawSessionByTabId = new Map();
 const rawSessionByChildSessionId = new Map();
-const pageSnapshotsByTabId = new Map();
-const pageActionChains = new Map();
+const turnSessions = new Map();
+const turnSessionByTabId = new Map();
+const pendingTurnAttachByTabId = new Map();
+const scopeBadgeMarks = new Map();
+// Only populated in headless Node test harnesses where neither chrome.offscreen
+// nor chrome.runtime.sendMessage is available. Never used in Chrome MV3.
+const fallbackKernelSessions = new Map();
 // Tabs whose debugger ownership is changing (attach, takeover, or teardown in
-// progress, or a short page action). Set synchronously before any await so two
-// requests can never both pass the ownership check for one tab.
+// progress). Set synchronously before any await so two requests can never both
+// pass the ownership check for one tab.
 const tabClaims = new Map();
 
 function errorPayload(error, fallbackCode = "extension_error") {
@@ -256,611 +277,883 @@ async function activateTab(tabId) {
   return publicTab(await chrome.tabs.update(tabId, { active: true }));
 }
 
-async function execute(tabId, func, args = []) {
-  const tab = await requireTab(tabId);
-  assertScriptable(tab);
-  const [{ result }] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func,
-    args,
-  });
-  if (result?.error) throw codedError(result.error.code, result.error.message);
-  return result;
+function normalizeScopeId(value) {
+  if (value == null || value === "") return "default";
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > 100) {
+    throw codedError("invalid_request", "scopeId must be a non-empty string of at most 100 characters");
+  }
+  return value.trim();
 }
 
-function snapshotPage(maxChars) {
-  const interactiveRoles = new Set([
-    "button", "checkbox", "combobox", "link", "listbox", "menuitem",
-    "menuitemcheckbox", "menuitemradio", "option", "radio", "searchbox",
-    "slider", "spinbutton", "switch", "tab", "textbox", "treeitem",
-  ]);
-  const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
-  const isVisible = (element) => {
-    if (element.closest("[aria-hidden='true'],[inert]")) return false;
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0" &&
-      rect.width > 0 && rect.height > 0;
-  };
+function normalizeAxContentParam(value) {
+  const raw = value == null ? "state" : String(value);
+  if (raw === "state" || raw === "axState") return "axState";
+  if (raw === "screenshot") return "screenshot";
+  if (raw === "both" || raw === "axStateAndScreenshot") return "axStateAndScreenshot";
+  throw codedError("invalid_request", "content must be state, screenshot, or both");
+}
 
-  const selectorFor = (element) => {
-    if (element.id) return `#${CSS.escape(element.id)}`;
-    const testId = element.getAttribute("data-testid");
-    if (testId) return `[data-testid="${CSS.escape(testId)}"]`;
-    const segments = [];
-    let current = element;
-    while (current && current.nodeType === Node.ELEMENT_NODE && current !== document.body && segments.length < 8) {
-      const tag = current.tagName.toLowerCase();
-      const siblings = current.parentElement
-        ? [...current.parentElement.children].filter((child) => child.tagName === current.tagName)
-        : [];
-      const suffix = siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : "";
-      segments.unshift(`${tag}${suffix}`);
-      current = current.parentElement;
+function recordScopeBadgeMark(scopeId, tabId, kind) {
+  let marks = scopeBadgeMarks.get(scopeId);
+  if (!marks) {
+    marks = { deliverable: new Set(), handoff: new Set() };
+    scopeBadgeMarks.set(scopeId, marks);
+  }
+  if (kind === "deliverable") {
+    marks.handoff.delete(tabId);
+    marks.deliverable.add(tabId);
+  } else if (kind === "handoff") {
+    marks.deliverable.delete(tabId);
+    marks.handoff.add(tabId);
+  } else {
+    marks.deliverable.delete(tabId);
+    marks.handoff.delete(tabId);
+  }
+}
+
+function syncTurnSessionMetrics(session) {
+  if (!session || session.kind !== "turn") return;
+  const info = cdpManager.getAttachmentInfo(session.tabId);
+  if (!info) return;
+  session.inFlight = info.inFlight;
+  if (info.lastUsedAt > session.lastUsedAt) {
+    session.lastUsedAt = info.lastUsedAt;
+  }
+}
+
+function finishTurnSession(session, state, endReason) {
+  if (!session) return;
+  session.state = state;
+  if (endReason) session.endReason = endReason;
+  if (turnSessionByTabId.get(session.tabId) === session.id) {
+    turnSessionByTabId.delete(session.tabId);
+  }
+}
+
+function requireTurnSession(sessionId) {
+  if (typeof sessionId !== "string" || sessionId.length < 20 || sessionId.length > 120) {
+    throw codedError("invalid_request", "sessionId is invalid");
+  }
+  const session = turnSessions.get(sessionId);
+  if (!session) throw codedError("debugger_session_not_found", "Turn debugger session was not found");
+  syncTurnSessionMetrics(session);
+  return session;
+}
+
+async function assertTabLeaseAccess(tabId, debuggerSessionId) {
+  const root = rootSessionFor(tabId);
+  if (debuggerSessionId != null) {
+    if (typeof debuggerSessionId !== "string" || debuggerSessionId.length === 0) {
+      throw codedError("invalid_request", "debuggerSessionId must be a string");
     }
-    return segments.join(" > ");
-  };
-
-  const implicitRole = (element) => {
-    const tag = element.tagName.toLowerCase();
-    if (tag === "a" && element.hasAttribute("href")) return "link";
-    if (tag === "button" || tag === "summary") return "button";
-    if (tag === "select") return element.multiple || element.size > 1 ? "listbox" : "combobox";
-    if (tag === "textarea" || element.isContentEditable) return "textbox";
-    if (tag !== "input") return "";
-    const type = String(element.type || "text").toLowerCase();
-    if (["button", "submit", "reset", "image"].includes(type)) return "button";
-    if (type === "checkbox") return "checkbox";
-    if (type === "radio") return "radio";
-    if (type === "range") return "slider";
-    if (type === "number") return "spinbutton";
-    if (type === "search") return "searchbox";
-    if (type === "hidden") return "";
-    return "textbox";
-  };
-
-  const accessibleName = (element) => {
-    const labelledBy = normalize(element.getAttribute("aria-labelledby"));
-    const labelledText = labelledBy
-      ? labelledBy.split(" ").map((id) => normalize(document.getElementById(id)?.textContent)).filter(Boolean).join(" ")
-      : "";
-    const labels = element.labels ? [...element.labels].map((label) => normalize(label.textContent)).filter(Boolean).join(" ") : "";
-    const inputValue = element instanceof HTMLInputElement && ["button", "submit", "reset"].includes(element.type)
-      ? element.value
-      : "";
-    return normalize(
-      element.getAttribute("aria-label") || labelledText || labels || element.getAttribute("alt") ||
-      inputValue || element.innerText || element.getAttribute("placeholder") ||
-      element.getAttribute("title") || element.getAttribute("name") || "",
-    ).slice(0, 160);
-  };
-
-  const roleSelector = [...interactiveRoles].map((role) => `[role="${role}"]`).join(",");
-  const interactiveSelector = [
-    "a[href]", "button", "summary", "input:not([type='hidden'])", "select", "textarea",
-    "[contenteditable='true']", "[tabindex]:not([tabindex='-1'])", roleSelector,
-  ].join(",");
-  const roleNameCounts = new Map();
-  const snapshotLines = [];
-  const elements = [];
-
-  for (const element of [...document.querySelectorAll(interactiveSelector)].filter(isVisible).slice(0, 500)) {
-    const role = element.getAttribute("role") || implicitRole(element) || "generic";
-    if (element.hasAttribute("role") && !interactiveRoles.has(role) && !element.matches("[tabindex]:not([tabindex='-1'])")) {
-      continue;
+    if (!root || !sessionHoldsRoot(debuggerSessionId, root)) {
+      throw codedError(
+        "debugger_session_mismatch",
+        `debuggerSessionId does not hold tab ${tabId}`,
+        occupancyDetails(tabId),
+      );
     }
-    const name = accessibleName(element);
-    const countKey = `${role}\u0000${name}`;
-    const nth = roleNameCounts.get(countKey) || 0;
-    roleNameCounts.set(countKey, nth + 1);
-    const ref = `e${elements.length + 1}`;
-    const selector = selectorFor(element);
-    const disabled = Boolean(element.disabled || element.getAttribute("aria-disabled") === "true");
-    const checked = typeof element.checked === "boolean" ? element.checked : undefined;
-    const selected = element.getAttribute("aria-selected") === "true" ||
-      (element instanceof HTMLOptionElement ? element.selected : undefined);
-    const expandedValue = element.getAttribute("aria-expanded");
-    const expanded = expandedValue == null ? undefined : expandedValue === "true";
-    const locator = {
-      selector,
-      role,
-      name,
-      nth,
-      id: element.id || undefined,
-      testId: element.getAttribute("data-testid") || undefined,
-      tag: element.tagName.toLowerCase(),
-      type: element.getAttribute("type") || undefined,
+    touchLease(root);
+    return;
+  }
+  if (root && root.kind !== "turn") {
+    if (!leaseReclaimable(root)) {
+      throw codedError(
+        "debugger_target_busy",
+        `A debugger session holds tab ${tabId}; pass its debuggerSessionId if it is yours`,
+        occupancyDetails(tabId),
+      );
+    }
+    // Expired, idle non-turn root: drop any stale borrowed wrapper before takeover.
+    if (cdpManager.getAttachmentInfo(tabId)?.borrowedRoot) {
+      await cdpManager.detachTab(tabId, "lease_expired");
+    }
+  }
+}
+
+const cdpManager = new CdpManager({
+  chromeApi: chrome,
+  protocolVersion: CDP_PROTOCOL_VERSION,
+  defaultIdleTtlMs: DEFAULT_LEASE_TTL_MS,
+  async getExistingRootSession(tabId, debuggerSessionId) {
+    if (typeof debuggerSessionId !== "string" || debuggerSessionId.length === 0) {
+      throw codedError("invalid_request", "debuggerSessionId must be a string");
+    }
+    const root = rootSessionFor(tabId);
+    if (!root || !sessionHoldsRoot(debuggerSessionId, root)) {
+      throw codedError(
+        "debugger_session_mismatch",
+        `debuggerSessionId does not hold tab ${tabId}`,
+        occupancyDetails(tabId),
+      );
+    }
+    touchLease(root);
+    return {
+      root,
+      release() {
+        touchLease(root);
+      },
     };
-    elements.push({
-      index: elements.length,
-      ref,
-      selector,
-      tag: locator.tag,
-      role,
-      type: locator.type,
-      name,
-      disabled,
-      checked,
-      selected,
-      expanded,
-      _locator: locator,
-    });
-    const states = [
-      disabled ? "disabled" : "",
-      checked === true ? "checked" : checked === false && ["checkbox", "radio", "switch"].includes(role) ? "checked=false" : "",
-      selected === true ? "selected" : "",
-      expanded === true ? "expanded" : expanded === false ? "expanded=false" : "",
-    ].filter(Boolean);
-    snapshotLines.push(`- ${role}${name ? ` "${name.replace(/"/g, '\\"')}"` : ""} [ref=${ref}]${states.length ? ` [${states.join(", ")}]` : ""}`);
-  }
-
-  return {
-    title: document.title,
-    url: location.href,
-    text: (document.body?.innerText || "").slice(0, maxChars),
-    truncated: (document.body?.innerText || "").length > maxChars,
-    snapshot: snapshotLines.join("\n"),
-    elements,
-  };
-}
-
-async function prepareActionTarget(locator, marker, kind, confirmed) {
-  const interactiveRoles = new Set([
-    "button", "checkbox", "combobox", "link", "listbox", "menuitem",
-    "menuitemcheckbox", "menuitemradio", "option", "radio", "searchbox",
-    "slider", "spinbutton", "switch", "tab", "textbox", "treeitem",
-  ]);
-  const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
-  const isVisible = (element) => {
-    if (element.closest("[aria-hidden='true'],[inert]")) return false;
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0" &&
-      rect.width > 0 && rect.height > 0;
-  };
-  const implicitRole = (element) => {
-    const tag = element.tagName.toLowerCase();
-    if (tag === "a" && element.hasAttribute("href")) return "link";
-    if (tag === "button" || tag === "summary") return "button";
-    if (tag === "select") return element.multiple || element.size > 1 ? "listbox" : "combobox";
-    if (tag === "textarea" || element.isContentEditable) return "textbox";
-    if (tag !== "input") return "";
-    const type = String(element.type || "text").toLowerCase();
-    if (["button", "submit", "reset", "image"].includes(type)) return "button";
-    if (type === "checkbox") return "checkbox";
-    if (type === "radio") return "radio";
-    if (type === "range") return "slider";
-    if (type === "number") return "spinbutton";
-    if (type === "search") return "searchbox";
-    if (type === "hidden") return "";
-    return "textbox";
-  };
-  const accessibleName = (element) => {
-    const labelledBy = normalize(element.getAttribute("aria-labelledby"));
-    const labelledText = labelledBy
-      ? labelledBy.split(" ").map((id) => normalize(document.getElementById(id)?.textContent)).filter(Boolean).join(" ")
-      : "";
-    const labels = element.labels ? [...element.labels].map((label) => normalize(label.textContent)).filter(Boolean).join(" ") : "";
-    const inputValue = element instanceof HTMLInputElement && ["button", "submit", "reset"].includes(element.type)
-      ? element.value
-      : "";
-    return normalize(
-      element.getAttribute("aria-label") || labelledText || labels || element.getAttribute("alt") ||
-      inputValue || element.innerText || element.getAttribute("placeholder") ||
-      element.getAttribute("title") || element.getAttribute("name") || "",
-    ).slice(0, 160);
-  };
-  const candidateSelector = [
-    "a[href]", "button", "summary", "input:not([type='hidden'])", "select", "textarea",
-    "[contenteditable='true']", "[tabindex]:not([tabindex='-1'])",
-    ...[...interactiveRoles].map((role) => `[role="${role}"]`),
-  ].join(",");
-  const roleMatches = locator.role
-    ? [...document.querySelectorAll(candidateSelector)].filter((element) =>
-      isVisible(element) &&
-      (element.getAttribute("role") || implicitRole(element) || "generic") === locator.role &&
-      accessibleName(element) === locator.name)
-    : [];
-  let element = roleMatches[locator.nth || 0];
-  if (!element && locator.id) element = document.getElementById(locator.id);
-  if (!element && locator.testId) {
-    element = [...document.querySelectorAll("[data-testid]")]
-      .find((candidate) => candidate.getAttribute("data-testid") === locator.testId);
-  }
-  if (!element && locator.selector) {
-    try {
-      element = document.querySelector(locator.selector);
-    } catch {
-      return { error: { code: "invalid_selector", message: `Invalid selector: ${locator.selector}` } };
-    }
-  }
-  if (!element) {
-    return { error: { code: "action_target_not_found", message: "The action target is no longer present. Take a fresh snapshot." } };
-  }
-  let rect = element.getBoundingClientRect();
-  if (!isVisible(element)) {
-    return { error: { code: "element_not_visible", message: "The action target is not visible. Take a fresh snapshot." } };
-  }
-  if (element.disabled || element.getAttribute("aria-disabled") === "true") {
-    return { error: { code: "element_disabled", message: "The action target is disabled." } };
-  }
-  if (kind === "click") {
-    const type = element.getAttribute("type")?.toLowerCase();
-    const submitsForm =
-      (element instanceof HTMLButtonElement && element.form && (!type || type === "submit")) ||
-      (element instanceof HTMLInputElement && (type === "submit" || type === "image"));
-    if (submitsForm && confirmed !== true) {
-      return {
-        error: {
-          code: "confirmation_required",
-          message: "This click may submit a form. Obtain explicit user confirmation and retry with confirmed=true.",
-        },
-      };
-    }
-  }
-  if (kind === "fill") {
-    if (element instanceof HTMLInputElement && element.type.toLowerCase() === "password") {
-      return { error: { code: "password_field_rejected", message: "Password fields cannot be filled" } };
-    }
-    const fillable = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element.isContentEditable;
-    if (!fillable) return { error: { code: "not_fillable", message: "The action target cannot be filled." } };
-    if (element.readOnly) return { error: { code: "element_disabled", message: "The action target is read-only." } };
-  }
-  if (kind === "select" && !(element instanceof HTMLSelectElement)) {
-    return { error: { code: "not_selectable", message: "select is only for native <select> elements; click a custom option ref instead." } };
-  }
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  await new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolve();
-    };
-    const timeout = setTimeout(finish, 500);
-    requestAnimationFrame(() => requestAnimationFrame(finish));
-  });
-  rect = element.getBoundingClientRect();
-  element.setAttribute("data-cab-action-target", marker);
-  if (["fill", "press", "select"].includes(kind)) element.focus();
-  const points = [
-    [rect.left + rect.width / 2, rect.top + rect.height / 2],
-    [rect.left + rect.width / 4, rect.top + rect.height / 2],
-    [rect.left + rect.width * 3 / 4, rect.top + rect.height / 2],
-    [rect.left + rect.width / 2, rect.top + rect.height / 4],
-    [rect.left + rect.width / 2, rect.top + rect.height * 3 / 4],
-  ];
-  const point = points.find(([x, y]) => {
-    const hit = document.elementFromPoint(x, y);
-    return hit && (hit === element || element.contains(hit));
-  });
-  if (kind === "click" && !point) {
-    element.removeAttribute("data-cab-action-target");
-    return { error: { code: "element_not_receiving_pointer", message: "Another element covers the action target." } };
-  }
-  return {
-    marker,
-    x: point?.[0],
-    y: point?.[1],
-    target: {
-      role: element.getAttribute("role") || implicitRole(element) || "generic",
-      name: accessibleName(element),
-      tag: element.tagName.toLowerCase(),
-    },
-  };
-}
-
-function inspectPreparedTarget(marker, x, y) {
-  const element = document.querySelector(`[data-cab-action-target="${marker}"]`);
-  if (!element) return { ok: false, reason: "target_removed" };
-  const hit = document.elementFromPoint(x, y);
-  return {
-    ok: Boolean(hit && (hit === element || element.contains(hit))),
-    hit: hit ? { tag: hit.tagName.toLowerCase(), role: hit.getAttribute("role"), text: String(hit.innerText || "").trim().slice(0, 80) } : null,
-  };
-}
-
-function performPreparedDomAction(marker, kind, value) {
-  const element = document.querySelector(`[data-cab-action-target="${marker}"]`);
-  if (!element) return { error: { code: "action_target_not_found", message: "The action target disappeared." } };
-  if (kind === "fill") {
-    if (element.isContentEditable) {
-      element.textContent = value;
-    } else {
-      const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-      if (!setter) return { error: { code: "not_fillable", message: "The action target has no native value setter." } };
-      setter.call(element, value);
-    }
-    element.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-    element.dispatchEvent(new Event("change", { bubbles: true }));
-    return { filled: true, length: value.length };
-  }
-  if (kind === "select") {
-    const values = Array.isArray(value) ? value.map(String) : [String(value)];
-    const matched = [];
-    for (const option of element.options) {
-      const selected = values.includes(option.value) || values.includes(String(option.label || option.text).trim());
-      option.selected = selected;
-      if (selected) matched.push(option.value);
-      if (selected && !element.multiple) break;
-    }
-    if (matched.length === 0) {
-      return { error: { code: "option_not_found", message: "No native option matches the requested value or label." } };
-    }
-    element.dispatchEvent(new Event("input", { bubbles: true }));
-    element.dispatchEvent(new Event("change", { bubbles: true }));
-    return { selected: true, values: matched };
-  }
-  return { error: { code: "invalid_action", message: `Unsupported DOM action: ${kind}` } };
-}
-
-function cleanupPreparedTarget(marker) {
-  const element = document.querySelector(`[data-cab-action-target="${marker}"]`);
-  if (element) element.removeAttribute("data-cab-action-target");
-  return { cleaned: Boolean(element) };
-}
-
-async function snapshotTab(tabId, maxChars) {
-  const result = await execute(tabId, snapshotPage, [maxChars]);
-  const snapshotId = `snapshot_${crypto.randomUUID()}`;
-  const refs = new Map();
-  const elements = (result?.elements || []).map((element) => {
-    if (typeof element.ref === "string" && element._locator) refs.set(element.ref, element._locator);
-    const { _locator, ...publicElement } = element;
-    return publicElement;
-  });
-  pageSnapshotsByTabId.set(tabId, {
-    id: snapshotId,
-    url: result.url,
-    refs,
-    createdAt: new Date().toISOString(),
-  });
-  return {
-    ...result,
-    elements,
-    snapshotId,
-    refCount: refs.size,
-  };
-}
-
-async function actionLocator(tabId, params) {
-  if (params.ref != null) {
-    if (typeof params.ref !== "string" || !/^e\d+$/.test(params.ref)) {
-      throw codedError("invalid_ref", "ref must look like e1, e2, and so on");
-    }
-    if (typeof params.snapshotId !== "string" || params.snapshotId.length === 0) {
-      throw codedError("snapshot_id_required", "Pass the snapshotId returned by browser_snapshot together with ref");
-    }
-    const snapshot = pageSnapshotsByTabId.get(tabId);
-    if (!snapshot) {
-      throw codedError("stale_ref", "No current snapshot exists for this tab. Take browser_snapshot and retry.");
-    }
-    if (snapshot.id !== params.snapshotId) {
-      // Another snapshot of this tab replaced the caller's; the same ref name may
-      // now point at a different element, so never resolve it silently.
-      throw codedError("stale_ref", "A newer snapshot replaced this one. Take a fresh browser_snapshot and retry.");
-    }
-    const tab = await requireTab(tabId);
-    if (tab.url !== snapshot.url) {
-      pageSnapshotsByTabId.delete(tabId);
-      throw codedError("stale_ref", "The tab navigated after the snapshot. Take a fresh browser_snapshot and retry.");
-    }
-    const locator = snapshot.refs.get(params.ref);
-    if (!locator) {
-      throw codedError("stale_ref", `Unknown ref ${params.ref}. Take a fresh browser_snapshot and retry.`);
-    }
-    return { ...locator, ref: params.ref, snapshotId: snapshot.id };
-  }
-  if (typeof params.selector === "string" && params.selector.length > 0 && params.selector.length <= 2_000) {
-    return { selector: params.selector };
-  }
-  throw codedError("invalid_action", "The action requires a ref from the latest snapshot or a CSS selector");
-}
-
-/**
- * Decide how a page action may use the tab's debugger. A caller that holds the
- * tab's lease passes its session ID and reuses that attachment. Without one,
- * the action claims the tab for its duration (taking over an expired lease if
- * needed) and attaches only briefly; it never borrows another task's lease.
- */
-async function pageDebuggerAccess(tabId, debuggerSessionId) {
-  if (debuggerSessionId == null) {
-    const access = await acquireTab(tabId, "page", {
+  },
+  async acquireTabAccess(tabId, { sessionId } = {}) {
+    const access = await acquireTab(tabId, "turn", {
       busyMessage: `A debugger session holds tab ${tabId}; pass its debuggerSessionId if it is yours`,
     });
-    return { root: null, reclaimed: access.reclaimed, release: access.release };
+    const scopeId = normalizeScopeId(sessionId);
+    const turnSession = {
+      id: `turn_${crypto.randomUUID()}`,
+      kind: "turn",
+      tabId,
+      scopeId,
+      state: "starting",
+      createdAt: new Date().toISOString(),
+      waiters: new Set(),
+      childSessionIds: new Set(),
+    };
+    initLease(turnSession, {
+      leaseTtlMs: DEFAULT_LEASE_TTL_MS,
+      ownerLabel: `turn:${scopeId}`.slice(0, MAX_LABEL_LENGTH),
+    });
+    const pending = {
+      turnSession,
+      releaseClaim: access.release,
+      claimReleased: false,
+    };
+    pendingTurnAttachByTabId.set(tabId, pending);
+    return {
+      reclaimed: access.reclaimed,
+      release(reason) {
+        if (pendingTurnAttachByTabId.get(tabId) === pending) {
+          pendingTurnAttachByTabId.delete(tabId);
+        }
+        if (!pending.claimReleased) {
+          pending.claimReleased = true;
+          pending.releaseClaim();
+        }
+        if (turnSession.state === "running" || turnSession.state === "starting") {
+          const finalState = reason === "lease_expired" || reason === "recovered"
+            ? "reclaimed"
+            : reason === "turnEnded" || reason === "stopped" || reason === "kernelReset"
+              ? "stopped"
+              : "detached";
+          finishTurnSession(turnSession, finalState, reason);
+        }
+      },
+    };
+  },
+});
+
+cdpManager.on("tabAttached", ({ tabId, borrowedRoot }) => {
+  if (borrowedRoot) return;
+  const pending = pendingTurnAttachByTabId.get(tabId);
+  if (!pending) return;
+  pendingTurnAttachByTabId.delete(tabId);
+  const { turnSession } = pending;
+  turnSession.state = "running";
+  turnSession.lastUsedAt = Date.now();
+  turnSessions.set(turnSession.id, turnSession);
+  turnSessionByTabId.set(tabId, turnSession.id);
+  if (!pending.claimReleased) {
+    pending.claimReleased = true;
+    pending.releaseClaim();
   }
-  if (typeof debuggerSessionId !== "string") {
-    throw codedError("invalid_request", "debuggerSessionId must be a string");
+});
+
+const overlayController = new OverlayController({
+  chromeApi: chrome,
+  defaultWaitForArrival: false,
+});
+
+const axEngine = new AxEngine({
+  cdp: cdpManager,
+  getTab: async (tabId) => {
+    try {
+      return await chrome.tabs.get(tabId);
+    } catch {
+      return { id: tabId, title: "", url: "" };
+    }
+  },
+  captureScreenshot: captureTabScreenshot,
+});
+
+const locatorEngine = new LocatorEngine({
+  cdp: cdpManager,
+  captureScreenshot: captureTabScreenshot,
+});
+
+const actionEngine = new ActionEngine({
+  cdp: cdpManager,
+  axEngine,
+  locatorEngine,
+  overlayController,
+  requireSubmitConfirmation: true,
+});
+
+locatorEngine.setActionEngine(actionEngine);
+
+async function ensureOffscreenDocument() {
+  if (!chrome.offscreen?.createDocument) return false;
+  if (offscreenCreating) {
+    await offscreenCreating;
+    return true;
   }
-  const root = rootSessionFor(tabId);
-  if (!root || !sessionHoldsRoot(debuggerSessionId, root)) {
-    throw codedError(
-      "debugger_session_mismatch",
-      `debuggerSessionId does not hold tab ${tabId}`,
-      occupancyDetails(tabId),
+
+  if (typeof chrome.runtime?.getContexts === "function") {
+    try {
+      const url = typeof chrome.runtime.getURL === "function"
+        ? chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)
+        : OFFSCREEN_DOCUMENT_PATH;
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ["OFFSCREEN_DOCUMENT"],
+        documentUrls: [url],
+      });
+      if (Array.isArray(contexts) && contexts.length > 0) return true;
+    } catch {
+      // Fall through to hasDocument / createDocument check.
+    }
+  } else if (typeof chrome.offscreen.hasDocument === "function") {
+    try {
+      if (await chrome.offscreen.hasDocument()) return true;
+    } catch {
+      // Proceed to createDocument.
+    }
+  }
+
+  offscreenCreating = (async () => {
+    try {
+      await chrome.offscreen.createDocument({
+        url: OFFSCREEN_DOCUMENT_PATH,
+        reasons: ["IFRAME_SCRIPTING", "WORKERS"],
+        justification: "Host isolated sandboxed JavaScript REPL workers for browser automation scripts",
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!/single offscreen document/i.test(msg)) {
+        throw codedError("offscreen_create_failed", msg);
+      }
+    }
+  })().finally(() => {
+    offscreenCreating = null;
+  });
+
+  await offscreenCreating;
+  return true;
+}
+
+async function runInFallbackKernel(message) {
+  const { createKernelSession } = await import("./kernel/repl-runtime.js");
+  const { scopeId, type } = message;
+
+  if (type === KERNEL_MESSAGE_TYPES.RESET || type === KERNEL_MESSAGE_TYPES.CANCEL) {
+    const existing = fallbackKernelSessions.get(scopeId);
+    if (existing) {
+      existing.reset();
+      fallbackKernelSessions.delete(scopeId);
+    }
+    return {
+      id: message.id,
+      ok: true,
+      output: {
+        logs: [],
+        displays: [],
+        images: [],
+        value: type === KERNEL_MESSAGE_TYPES.CANCEL
+          ? { cancelled: true, scopeId }
+          : { reset: true, scopeId },
+      },
+      resetRequired: type === KERNEL_MESSAGE_TYPES.CANCEL,
+    };
+  }
+
+  let entry = fallbackKernelSessions.get(scopeId);
+  if (!entry) {
+    entry = {
+      activeRequestMeta: {},
+      session: null,
+    };
+    entry.session = createKernelSession({
+      executeCommand: (command, params) =>
+        dispatchKernelCommand(command, params, {
+          scopeId,
+          requestMeta: entry.activeRequestMeta,
+        }),
+    });
+    fallbackKernelSessions.set(scopeId, entry);
+  }
+
+  entry.activeRequestMeta = message.requestMeta || {};
+  const timeoutMs = Number(message.requestMeta?.timeoutMs);
+
+  let timer = null;
+  try {
+    const execPromise = entry.session.execute(message.script, message.requestMeta || {});
+    const result = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? await Promise.race([
+          execPromise,
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              fallbackKernelSessions.delete(scopeId);
+              resolve({
+                ok: false,
+                output: { logs: [], displays: [], images: [], value: undefined },
+                error: {
+                  name: "Error",
+                  code: "kernel_timeout",
+                  message: `Kernel script timed out after ${timeoutMs}ms`,
+                },
+                resetRequired: true,
+              });
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ])
+      : await execPromise;
+
+    return {
+      id: message.id,
+      ok: result.ok,
+      output: result.output,
+      ...(result.error ? { error: result.error } : {}),
+      ...(result.resetRequired ? { resetRequired: true } : {}),
+    };
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
+}
+
+async function sendKernelRequest(message) {
+  if (chrome.offscreen?.createDocument) {
+    await ensureOffscreenDocument();
+    return chrome.runtime.sendMessage(message);
+  }
+  if (typeof chrome.runtime?.sendMessage === "function") {
+    return chrome.runtime.sendMessage(message);
+  }
+  return runInFallbackKernel(message);
+}
+
+async function waitForTabLoadState(tabId, { state = "load", timeoutMs = 10_000, scopeId = "default", debuggerSessionId = null } = {}) {
+  await assertTabLeaseAccess(tabId, debuggerSessionId);
+  await cdpManager.ensureAttached(tabId, { sessionId: scopeId, debuggerSessionId });
+  const targetState = ["domcontentloaded", "load", "networkidle"].includes(String(state))
+    ? String(state)
+    : "load";
+  const effectiveTimeout = Math.max(100, Math.min(60_000, Number(timeoutMs) || 10_000));
+
+  const readReadyState = async () => {
+    try {
+      const res = await cdpManager.call(
+        tabId,
+        "Runtime.evaluate",
+        { expression: "document.readyState", returnByValue: true },
+        { sessionId: scopeId, debuggerSessionId, timeoutMs: Math.min(effectiveTimeout, 3_000) },
+      );
+      return typeof res?.result?.value === "string" ? res.result.value : "";
+    } catch {
+      return "";
+    }
+  };
+
+  const isReady = (readyState) => {
+    if (targetState === "domcontentloaded") {
+      return readyState === "interactive" || readyState === "complete";
+    }
+    return readyState === "complete";
+  };
+
+  let readyState = await readReadyState();
+  if (isReady(readyState)) {
+    return { loaded: true, tabId, state: targetState, readyState };
+  }
+
+  await cdpManager.waitForPageLoadEvent(tabId, {
+    timeoutMs: effectiveTimeout,
+    classificationTimeoutMs: Math.min(effectiveTimeout, 1_000),
+  });
+  readyState = await readReadyState();
+  return { loaded: isReady(readyState), tabId, state: targetState, readyState };
+}
+
+async function navigateHistoryStep(tabId, delta, { scopeId = "default", debuggerSessionId = null } = {}) {
+  await requireTab(tabId);
+  if (delta < 0 && typeof chrome.tabs?.goBack === "function") {
+    await chrome.tabs.goBack(tabId);
+    return publicTab(await requireTab(tabId));
+  }
+  if (delta > 0 && typeof chrome.tabs?.goForward === "function") {
+    await chrome.tabs.goForward(tabId);
+    return publicTab(await requireTab(tabId));
+  }
+  await assertTabLeaseAccess(tabId, debuggerSessionId);
+  const history = await cdpManager.call(tabId, "Page.getNavigationHistory", {}, { sessionId: scopeId, debuggerSessionId });
+  const nextIndex = (history?.currentIndex ?? 0) + delta;
+  const entry = Array.isArray(history?.entries) ? history.entries[nextIndex] : null;
+  if (entry && Number.isInteger(entry.id)) {
+    await cdpManager.call(
+      tabId,
+      "Page.navigateToHistoryEntry",
+      { entryId: entry.id },
+      { sessionId: scopeId, debuggerSessionId },
     );
   }
-  root.inFlight += 1;
-  touchLease(root);
-  return {
-    root,
-    reclaimed: null,
-    release() {
-      root.inFlight -= 1;
-      touchLease(root);
-    },
-  };
+  return publicTab(await requireTab(tabId));
 }
 
-async function withPageDebugger(tabId, access, operation) {
-  if (!chrome.debugger?.attach || !chrome.debugger?.sendCommand) {
-    throw codedError("page_control_not_supported", "Chrome debugger API is unavailable");
-  }
-  const reuseAttachment = access.root != null;
-  let attached = false;
-  try {
-    if (!reuseAttachment) {
-      await chrome.debugger.attach({ tabId }, CDP_PROTOCOL_VERSION);
-      attached = true;
-    }
-    return await operation({ tabId });
-  } catch (error) {
-    if (typeof error?.code === "string") throw error;
-    throw codedError("page_control_cdp_error", error instanceof Error ? error.message : String(error));
-  } finally {
-    if (attached) {
-      try {
-        await chrome.debugger.detach({ tabId });
-      } catch {
-        // The tab may have closed during the action.
-      }
-    }
-  }
-}
-
-function keyDescriptor(input) {
-  const aliases = { Space: " ", Spacebar: " ", Esc: "Escape", Down: "ArrowDown", Up: "ArrowUp", Left: "ArrowLeft", Right: "ArrowRight" };
-  const key = aliases[input] || input;
-  const known = {
-    Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
-    Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
-    Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
-    ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
-    ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
-    ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 },
-    ArrowRight: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
-    Home: { key: "Home", code: "Home", windowsVirtualKeyCode: 36 },
-    End: { key: "End", code: "End", windowsVirtualKeyCode: 35 },
-    PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
-    PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
-    " ": { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
-  };
-  if (known[key]) return known[key];
-  if (typeof key === "string" && [...key].length === 1) {
-    const upper = key.toUpperCase();
-    return { key, code: /^[A-Z]$/.test(upper) ? `Key${upper}` : "", windowsVirtualKeyCode: upper.codePointAt(0), text: key };
-  }
-  throw codedError("unsupported_key", `Unsupported key: ${String(input)}`);
-}
-
-function serializePageAction(tabId, operation) {
-  const previous = pageActionChains.get(tabId) || Promise.resolve();
-  const current = previous.catch(() => {}).then(operation);
-  pageActionChains.set(tabId, current);
-  return current.finally(() => {
-    if (pageActionChains.get(tabId) === current) pageActionChains.delete(tabId);
-  });
-}
-
-async function pageAction(params) {
-  const allowedKinds = new Set(["click", "fill", "press", "select"]);
-  if (!allowedKinds.has(params.kind)) {
-    throw codedError("invalid_action", "kind must be click, fill, press, or select");
-  }
+async function captureAxStateRpc(params) {
   const tab = await requireTab(params.tabId);
   assertScriptable(tab);
-  return serializePageAction(params.tabId, async () => {
-    const locator = await actionLocator(params.tabId, params);
-    const access = await pageDebuggerAccess(params.tabId, params.debuggerSessionId);
-    const marker = `cab-${crypto.randomUUID()}`;
-    let prepared = null;
-    try {
-      if (params.kind === "click") {
-        const result = await withPageDebugger(params.tabId, access, async (target) => {
-          for (let attempt = 1; attempt <= 2; attempt += 1) {
-            prepared = await execute(params.tabId, prepareActionTarget, [locator, marker, "click", params.confirmed === true]);
-            const hit = await execute(params.tabId, inspectPreparedTarget, [marker, prepared.x, prepared.y]);
-            if (!hit?.ok) {
-              if (attempt < 2) {
-                await execute(params.tabId, cleanupPreparedTarget, [marker]);
-                continue;
-              }
-              throw codedError("action_target_moved", `The target moved before click (${hit?.reason || "hit test changed"}). Take a fresh snapshot.`);
-            }
-            await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
-              type: "mouseMoved", x: prepared.x, y: prepared.y, button: "none", buttons: 0,
-            });
-            const hovered = await execute(params.tabId, inspectPreparedTarget, [marker, prepared.x, prepared.y]);
-            if (!hovered?.ok) {
-              if (attempt < 2) {
-                await execute(params.tabId, cleanupPreparedTarget, [marker]);
-                continue;
-              }
-              throw codedError("action_target_moved", "Hover moved or covered the target before mouse press. Take a fresh snapshot.");
-            }
-            let mouseDown = false;
-            try {
-              await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
-                type: "mousePressed", x: prepared.x, y: prepared.y, button: "left", buttons: 1, clickCount: 1,
-              });
-              mouseDown = true;
-              await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
-                type: "mouseReleased", x: prepared.x, y: prepared.y, button: "left", buttons: 0, clickCount: 1,
-              });
-              mouseDown = false;
-              return { clicked: true, point: { x: prepared.x, y: prepared.y }, target: prepared.target, attempts: attempt };
-            } finally {
-              if (mouseDown) {
-                try {
-                  await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
-                    type: "mouseReleased", x: prepared.x, y: prepared.y, button: "left", buttons: 0, clickCount: 1,
-                  });
-                } catch {
-                  // Avoid masking the original failure while releasing a potentially held button.
-                }
-              }
-            }
-          }
-          throw codedError("action_target_moved", "The click target could not be stabilized.");
-        });
-        pageSnapshotsByTabId.delete(params.tabId);
-        return { ...result, ref: params.ref, snapshotId: locator.snapshotId, needsSnapshot: true };
-      }
-
-      prepared = await execute(params.tabId, prepareActionTarget, [locator, marker, params.kind, params.confirmed === true]);
-      if (params.kind === "press") {
-        if (typeof params.key !== "string" || params.key.length === 0 || params.key.length > 40) {
-          throw codedError("invalid_action", "press requires a key string");
-        }
-        const descriptor = keyDescriptor(params.key);
-        const result = await withPageDebugger(params.tabId, access, async (target) => {
-          await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", { type: "keyDown", ...descriptor });
-          const { text, ...keyUpDescriptor } = descriptor;
-          await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", { type: "keyUp", ...keyUpDescriptor });
-          return { pressed: true, key: descriptor.key, target: prepared.target };
-        });
-        pageSnapshotsByTabId.delete(params.tabId);
-        return { ...result, ref: params.ref, snapshotId: locator.snapshotId, needsSnapshot: true };
-      }
-      if (params.kind === "fill") {
-        if (typeof params.value !== "string" || params.value.length > 100_000) {
-          throw codedError("invalid_action", "fill requires a string value of at most 100000 characters");
-        }
-        const result = await execute(params.tabId, performPreparedDomAction, [marker, "fill", params.value]);
-        pageSnapshotsByTabId.delete(params.tabId);
-        return { ...result, ref: params.ref, snapshotId: locator.snapshotId, needsSnapshot: true };
-      }
-      const values = params.values ?? (params.value == null ? null : [params.value]);
-      if (!Array.isArray(values) || values.length === 0 || values.length > 100 || values.some((value) => typeof value !== "string" || value.length > 1_000)) {
-        throw codedError("invalid_action", "select requires value or values containing 1 to 100 strings");
-      }
-      const result = await execute(params.tabId, performPreparedDomAction, [marker, "select", values]);
-      pageSnapshotsByTabId.delete(params.tabId);
-      return { ...result, ref: params.ref, snapshotId: locator.snapshotId, needsSnapshot: true };
-    } finally {
-      if (prepared) {
-        try {
-          await execute(params.tabId, cleanupPreparedTarget, [marker]);
-        } catch {
-          // Cleanup is best-effort when a successful action navigates or replaces the target.
-        }
-      }
-      access.release();
-    }
+  const scopeId = normalizeScopeId(params.scopeId);
+  const debuggerSessionId = params.debuggerSessionId ?? null;
+  await assertTabLeaseAccess(tab.id, debuggerSessionId);
+  const content = normalizeAxContentParam(params.content);
+  void overlayController.trackTab(scopeId, tab.id).catch(() => {});
+  const result = await axEngine.capture(tab.id, {
+    content,
+    disableDiffing: Boolean(params.disableDiffing),
+    fullPage: Boolean(params.fullPage),
+    clip: params.clip ?? null,
+    format: params.format ?? "jpeg",
+    quality: params.quality ?? 80,
+    sessionId: scopeId,
+    debuggerSessionId,
   });
+  return { ...result, scopeId };
+}
+
+async function performAxActionRpc(params) {
+  const tab = await requireTab(params.tabId);
+  assertScriptable(tab);
+  const scopeId = normalizeScopeId(params.scopeId);
+  const debuggerSessionId = params.debuggerSessionId ?? null;
+  await assertTabLeaseAccess(tab.id, debuggerSessionId);
+  void overlayController.trackTab(scopeId, tab.id).catch(() => {});
+  const result = await actionEngine.performAxAction(tab.id, params.action, {
+    sessionId: scopeId,
+    turnId: scopeId,
+    debuggerSessionId,
+    confirmed: Boolean(params.confirmed ?? params.action?.confirmed),
+    waitForArrival: params.waitForCursorArrival ?? params.waitForArrival,
+  });
+  return { ...result, tabId: tab.id, scopeId };
+}
+
+async function endTurnRpc(params = {}) {
+  const scopeId = normalizeScopeId(params.scopeId);
+  const explicitDeliverables = Array.isArray(params.deliverableTabIds) ? params.deliverableTabIds : [];
+  const explicitHandoffs = Array.isArray(params.handoffTabIds) ? params.handoffTabIds : [];
+  const marks = scopeBadgeMarks.get(scopeId);
+  scopeBadgeMarks.delete(scopeId);
+
+  const deliverableSet = new Set(explicitDeliverables.filter((id) => Number.isInteger(id) && id >= 0));
+  const handoffSet = new Set(explicitHandoffs.filter((id) => Number.isInteger(id) && id >= 0));
+  if (marks) {
+    for (const id of marks.deliverable) {
+      if (!handoffSet.has(id)) deliverableSet.add(id);
+    }
+    for (const id of marks.handoff) {
+      if (!deliverableSet.has(id)) handoffSet.add(id);
+    }
+  }
+
+  const detached = await cdpManager.detachSessionTabs(scopeId, "turnEnded");
+  axEngine.clearSession(scopeId);
+  const overlay = await overlayController.endTurn(scopeId, null, {
+    deliverableTabIds: [...deliverableSet],
+    handoffTabIds: [...handoffSet],
+  });
+  return {
+    ended: true,
+    scopeId,
+    detachedTabIds: detached.detachedTabIds,
+    hiddenTabIds: overlay.hiddenTabIds,
+    deliverableTabIds: overlay.deliverableTabIds,
+    handoffTabIds: overlay.handoffTabIds,
+    restoredTabIds: overlay.restoredTabIds,
+  };
+}
+
+async function executeKernelRpc(params = {}) {
+  if (typeof params.script !== "string" || params.script.length === 0 || params.script.length > MAX_KERNEL_SCRIPT_CHARS) {
+    throw codedError("invalid_request", `script must be a non-empty string of at most ${MAX_KERNEL_SCRIPT_CHARS} characters`);
+  }
+  const scopeId = normalizeScopeId(params.scopeId);
+  const tabId = params.tabId == null
+    ? undefined
+    : integerParameter(params.tabId, "tabId", { defaultValue: 0, min: 0, max: Number.MAX_SAFE_INTEGER });
+  const timeoutMs = integerParameter(params.timeoutMs, "timeoutMs", {
+    defaultValue: DEFAULT_KERNEL_TIMEOUT_MS,
+    min: 100,
+    max: MAX_KERNEL_TIMEOUT_MS,
+  });
+  if (params.debuggerSessionId != null && (typeof params.debuggerSessionId !== "string" || params.debuggerSessionId.length === 0)) {
+    throw codedError("invalid_request", "debuggerSessionId must be a non-empty string");
+  }
+
+  void overlayController.startSession(scopeId, scopeId).catch(() => {});
+
+  const requestId = `kern_${nextKernelRequestId++}`;
+  const response = await sendKernelRequest({
+    type: KERNEL_MESSAGE_TYPES.EXECUTE,
+    id: requestId,
+    scopeId,
+    script: params.script,
+    requestMeta: {
+      scopeId,
+      ...(tabId !== undefined ? { tabId } : {}),
+      timeoutMs,
+      ...(params.debuggerSessionId ? { debuggerSessionId: params.debuggerSessionId } : {}),
+      ...(params.waitForCursorArrival !== undefined ? { waitForCursorArrival: Boolean(params.waitForCursorArrival) } : {}),
+    },
+  });
+
+  if (!isKernelResponse(response)) {
+    throw codedError("kernel_bridge_error", "Offscreen JS kernel returned an invalid response");
+  }
+
+  if (response.ok) {
+    return {
+      scopeId,
+      ok: true,
+      value: response.output.value,
+      logs: response.output.logs,
+      displays: response.output.displays,
+      images: response.output.images,
+    };
+  }
+
+  const errCode = response.error?.code || "kernel_error";
+  const errMessage = response.error?.message || "Kernel execution failed";
+  const errorDetails = response.error?.details && typeof response.error.details === "object" && !Array.isArray(response.error.details)
+    ? response.error.details
+    : {};
+  throw codedError(errCode, errMessage, {
+    ...errorDetails,
+    scopeId,
+    ...(response.error?.name ? { name: response.error.name } : {}),
+    ...(response.error?.stack ? { stack: response.error.stack } : {}),
+    ...(response.resetRequired ? { resetRequired: true } : {}),
+    logs: response.output?.logs || [],
+    displays: response.output?.displays || [],
+    imageCount: response.output?.images?.length || 0,
+  });
+}
+
+async function resetKernelRpc(params = {}) {
+  const scopeId = normalizeScopeId(params.scopeId);
+  const requestId = `kern_${nextKernelRequestId++}`;
+  try {
+    await sendKernelRequest({
+      type: KERNEL_MESSAGE_TYPES.RESET,
+      id: requestId,
+      scopeId,
+      requestMeta: { scopeId },
+    });
+  } catch {
+    // Continue detaching turn debuggers and clearing overlays even if offscreen doc wasn't open.
+  }
+  scopeBadgeMarks.delete(scopeId);
+  const detached = await cdpManager.detachSessionTabs(scopeId, "kernelReset");
+  axEngine.clearSession(scopeId);
+  await overlayController.endTurn(scopeId, null, { deliverableTabIds: [], handoffTabIds: [] });
+  return {
+    reset: true,
+    scopeId,
+    detachedTabIds: detached.detachedTabIds,
+  };
+}
+
+async function dispatchKernelCommand(command, params = {}, { scopeId = "default", requestMeta = {} } = {}) {
+  const effectiveScopeId = normalizeScopeId(params.scopeId ?? scopeId);
+  const debuggerSessionId = params.debuggerSessionId ?? requestMeta?.debuggerSessionId ?? null;
+  const waitForArrival = params.waitForArrival ?? params.waitForCursorArrival ?? requestMeta?.waitForCursorArrival;
+
+  switch (command) {
+    case "browser.status":
+      return dispatch("browser.status", {});
+    case "tabs.list":
+      return dispatch("tabs.list", {});
+    case "tabs.get":
+      return publicTab(await requireTab(params.tabId));
+    case "tabs.create":
+      return dispatch("tabs.create", params);
+    case "tabs.close":
+      return dispatch("tabs.close", params);
+    case "tabs.activate":
+      return dispatch("tabs.activate", params);
+    case "tabs.navigate":
+      return dispatch("tabs.navigate", params);
+    case "tab.back":
+      return navigateHistoryStep(params.tabId, -1, { scopeId: effectiveScopeId, debuggerSessionId });
+    case "tab.forward":
+      return navigateHistoryStep(params.tabId, 1, { scopeId: effectiveScopeId, debuggerSessionId });
+    case "tab.reload": {
+      await requireTab(params.tabId);
+      if (typeof chrome.tabs?.reload === "function") {
+        await chrome.tabs.reload(params.tabId, { bypassCache: Boolean(params.bypassCache) });
+      } else {
+        await assertTabLeaseAccess(params.tabId, debuggerSessionId);
+        await cdpManager.call(
+          params.tabId,
+          "Page.reload",
+          { ignoreCache: Boolean(params.bypassCache) },
+          { sessionId: effectiveScopeId, debuggerSessionId },
+        );
+      }
+      return publicTab(await requireTab(params.tabId));
+    }
+    case "tab.waitForLoadState":
+      return waitForTabLoadState(params.tabId, {
+        state: params.state,
+        timeoutMs: params.timeoutMs,
+        scopeId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    case "tab.evaluate": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      if (typeof params.expression !== "string" || params.expression.trim().length === 0) {
+        throw codedError("invalid_request", "tab.evaluate requires a non-empty expression");
+      }
+      const evalExpr = params.isFunction
+        ? `(${params.expression})(${"arg" in params ? JSON.stringify(params.arg) : ""})`
+        : params.expression;
+      const evaluated = await cdpManager.call(
+        tab.id,
+        "Runtime.evaluate",
+        { expression: evalExpr, returnByValue: true, awaitPromise: true },
+        { sessionId: effectiveScopeId, debuggerSessionId },
+      );
+      if (evaluated?.exceptionDetails) {
+        throw codedError(
+          "evaluate_error",
+          evaluated.exceptionDetails.exception?.description
+            || evaluated.exceptionDetails.text
+            || "Page evaluation threw an exception",
+        );
+      }
+      return evaluated?.result?.value;
+    }
+    case "tab.markDeliverable": {
+      const tab = await requireTab(params.tabId);
+      recordScopeBadgeMark(effectiveScopeId, tab.id, "deliverable");
+      return overlayController.setTabBadge(tab.id, "deliverable");
+    }
+    case "tab.markHandoff": {
+      const tab = await requireTab(params.tabId);
+      recordScopeBadgeMark(effectiveScopeId, tab.id, "handoff");
+      return overlayController.setTabBadge(tab.id, "handoff");
+    }
+    case "tab.markBadge": {
+      const tab = await requireTab(params.tabId);
+      recordScopeBadgeMark(effectiveScopeId, tab.id, params.badge ?? null);
+      return overlayController.setTabBadge(tab.id, params.badge ?? null);
+    }
+    case "tab.screenshot": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return captureTabScreenshot(cdpManager, tab.id, {
+        format: params.format,
+        quality: params.quality,
+        fullPage: params.fullPage,
+        clip: params.clip,
+        preferDirectCapture: params.preferDirectCapture,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+        timeoutMs: params.timeoutMs,
+      });
+    }
+    case "turn.end":
+      return endTurnRpc({ ...params, scopeId: effectiveScopeId });
+    case "ax.get":
+      return captureAxStateRpc({ ...params, scopeId: effectiveScopeId, debuggerSessionId });
+    case "ax.action":
+      return performAxActionRpc({
+        ...params,
+        scopeId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    case "locator.click": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return locatorEngine.clickLocator(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "locator.fill": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return locatorEngine.fillLocator(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "locator.press": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return locatorEngine.pressLocator(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "locator.pressSequentially": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return locatorEngine.pressSequentially(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "locator.selectOption": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return locatorEngine.selectOption(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "locator.setChecked": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return locatorEngine.setChecked(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "locator.waitFor": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return locatorEngine.waitFor(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "locator.query": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      const queried = await locatorEngine.query(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+      return queried.value;
+    }
+    case "cua.click": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return actionEngine.clickPoint(tab.id, {
+        ...params,
+        deferPageLoadWait: (promise) => axEngine.trackDeferredPageLoad(tab.id, promise, effectiveScopeId),
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "cua.move": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return actionEngine.moveMouse(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "cua.drag": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return actionEngine.dragPath(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "cua.scroll": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      void overlayController.trackTab(effectiveScopeId, tab.id).catch(() => {});
+      return actionEngine.scrollPoint(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        turnId: effectiveScopeId,
+        debuggerSessionId,
+        waitForArrival,
+      });
+    }
+    case "cua.type": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return actionEngine.typeText(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "cua.keypress": {
+      const tab = await requireTab(params.tabId);
+      assertScriptable(tab);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return actionEngine.dispatchKeyPress(tab.id, {
+        ...params,
+        sessionId: effectiveScopeId,
+        debuggerSessionId,
+      });
+    }
+    case "cdp.call": {
+      const tab = await requireTab(params.tabId);
+      await assertTabLeaseAccess(tab.id, debuggerSessionId);
+      return cdpManager.call(
+        tab.id,
+        params.method,
+        params.params ?? {},
+        {
+          sessionId: effectiveScopeId,
+          debuggerSessionId,
+          timeoutMs: params.timeoutMs,
+        },
+      );
+    }
+    default:
+      throw codedError("method_not_found", `Unsupported kernel command: ${String(command)}`);
+  }
 }
 
 function integerParameter(value, name, { defaultValue, min, max }) {
@@ -1108,6 +1401,11 @@ function rootSessionFor(tabId) {
   if (raw?.state === "running") return raw;
   const network = networkSessions.get(networkSessionByTabId.get(tabId));
   if (network?.state === "running" && network.attachmentOwner === "network") return network;
+  const turn = turnSessions.get(turnSessionByTabId.get(tabId));
+  if (turn?.state === "running") {
+    syncTurnSessionMetrics(turn);
+    return turn;
+  }
   return null;
 }
 
@@ -1142,16 +1440,19 @@ function leaseExpiresAt(root) {
 
 /** Commands still awaiting Chrome, or a long poll still waiting, keep a lease. */
 function leaseActive(root) {
+  if (root.kind === "turn") syncTurnSessionMetrics(root);
   return root.inFlight > 0 ||
     root.waiters.size > 0 ||
     projectionsOf(root).some((projection) => projection.waiters.size > 0);
 }
 
 function leaseReclaimable(root, now = Date.now()) {
+  if (root.kind === "turn") syncTurnSessionMetrics(root);
   return !leaseActive(root) && now >= leaseExpiresAt(root);
 }
 
 function describeSession(session, now = Date.now()) {
+  if (session.kind === "turn") syncTurnSessionMetrics(session);
   const described = {
     sessionId: session.id,
     kind: session.kind,
@@ -1161,12 +1462,14 @@ function describeSession(session, now = Date.now()) {
     createdAt: session.createdAt,
     lastUsedAt: new Date(session.lastUsedAt).toISOString(),
     ownerLabel: session.ownerLabel ?? null,
+    ...(session.kind === "turn" ? { scopeId: session.scopeId } : {}),
   };
   if (session.kind === "network") {
     described.attachmentOwner = session.attachmentOwner;
     if (session.rawSessionId) described.rawSessionId = session.rawSessionId;
   }
   if (rootOf(session) !== session) return described;
+  const turnInfo = session.kind === "turn" ? cdpManager.getAttachmentInfo(session.tabId) : null;
   return {
     ...described,
     leaseTtlMs: session.leaseTtlMs,
@@ -1176,6 +1479,7 @@ function describeSession(session, now = Date.now()) {
     waiting: session.waiters.size,
     active: leaseActive(session),
     ...(session.kind === "raw" ? { childTargets: session.childSessionIds.size } : {}),
+    ...(session.kind === "turn" ? { childTargets: turnInfo?.childTargetCount ?? 0 } : {}),
   };
 }
 
@@ -1270,6 +1574,20 @@ function finishRawSession(session, state, endReason) {
  */
 async function closeRootSession(root, finalState, endReason) {
   if (root.state !== "running") return null;
+  if (root.kind === "turn") {
+    root.state = "stopping";
+    const release = tabClaims.has(root.tabId) ? () => {} : claimTab(root.tabId, "stopping");
+    let cleanupError = null;
+    try {
+      await cdpManager.detachTab(root.tabId, endReason || finalState);
+    } catch (error) {
+      cleanupError = error instanceof Error ? error.message : String(error);
+    } finally {
+      finishTurnSession(root, finalState, endReason);
+      release();
+    }
+    return cleanupError;
+  }
   const projections = projectionsOf(root);
   root.state = "stopping";
   for (const projection of projections) finishNetworkSession(projection, "detached", endReason || finalState);
@@ -1291,6 +1609,9 @@ async function closeRootSession(root, finalState, endReason) {
       cleanupError = error instanceof Error ? error.message : String(error);
     }
   } finally {
+    if (cdpManager.getAttachmentInfo(root.tabId)?.borrowedRoot) {
+      cdpManager.handleDebuggerDetach({ tabId: root.tabId }, endReason || finalState);
+    }
     if (root.kind === "raw") finishRawSession(root, finalState, endReason);
     else finishNetworkSession(root, finalState, endReason);
     release();
@@ -1300,6 +1621,7 @@ async function closeRootSession(root, finalState, endReason) {
 
 function findDebuggerSession(sessionId) {
   if (typeof sessionId === "string" && sessionId.startsWith("net_")) return requireNetworkSession(sessionId);
+  if (typeof sessionId === "string" && sessionId.startsWith("turn_")) return requireTurnSession(sessionId);
   return requireRawSession(sessionId);
 }
 
@@ -1310,7 +1632,12 @@ function listDebuggerSessions(params) {
     max: Number.MAX_SAFE_INTEGER,
   });
   const now = Date.now();
-  const tabIds = new Set([...rawSessionByTabId.keys(), ...networkSessionByTabId.keys(), ...tabClaims.keys()]);
+  const tabIds = new Set([
+    ...rawSessionByTabId.keys(),
+    ...networkSessionByTabId.keys(),
+    ...turnSessionByTabId.keys(),
+    ...tabClaims.keys(),
+  ]);
   const sessions = [];
   const claims = [];
   for (const id of [...tabIds].sort((a, b) => a - b)) {
@@ -1592,6 +1919,7 @@ function markNetworkSessionDetached(tabId, endReason) {
 }
 
 function handleDebuggerEvent(source, method, params) {
+  cdpManager.handleDebuggerEvent(source, method, params);
   handleRawDebuggerEvent(source, method, params);
   if (!Number.isInteger(source?.tabId)) return;
   const sessionId = networkSessionByTabId.get(source.tabId);
@@ -1601,6 +1929,7 @@ function handleDebuggerEvent(source, method, params) {
 }
 
 function handleDebuggerDetach(source, reason) {
+  cdpManager.handleDebuggerDetach(source, reason);
   const handledRaw = handleRawDebuggerDetach(source, reason);
   if (!Number.isInteger(source?.tabId)) return;
   if (!handledRaw) markNetworkSessionDetached(source.tabId, reason || "chrome_detached");
@@ -1924,23 +2253,28 @@ async function dispatch(method, params) {
       return activateTab(params.tabId);
     case "tabs.navigate": {
       await requireTab(params.tabId);
-      pageSnapshotsByTabId.delete(params.tabId);
-      return publicTab(await chrome.tabs.update(params.tabId, { url: safeUrl(params.url) }));
+      const updated = publicTab(await chrome.tabs.update(params.tabId, { url: safeUrl(params.url) }));
+      if (params.waitForLoad === true) {
+        await waitForTabLoadState(params.tabId, {
+          state: params.waitUntil || "load",
+          timeoutMs: params.timeoutMs,
+          scopeId: normalizeScopeId(params.scopeId),
+          debuggerSessionId: params.debuggerSessionId ?? null,
+        });
+        return publicTab(await requireTab(params.tabId));
+      }
+      return updated;
     }
-    case "page.snapshot":
-      return snapshotTab(params.tabId, Math.min(params.maxChars || MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_CHARS));
-    case "page.screenshot": {
-      const tab = await requireTab(params.tabId);
-      await activateTab(params.tabId);
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      return { dataUrl, tabId: params.tabId };
-    }
-    case "page.click":
-      return pageAction({ ...params, kind: "click" });
-    case "page.fill":
-      return pageAction({ ...params, kind: "fill" });
-    case "page.act":
-      return pageAction(params);
+    case "kernel.execute":
+      return executeKernelRpc(params);
+    case "kernel.reset":
+      return resetKernelRpc(params);
+    case "ax.state":
+      return captureAxStateRpc(params);
+    case "ax.action":
+      return performAxActionRpc(params);
+    case "turn.end":
+      return endTurnRpc(params);
     case "network.start":
       return startNetworkSession(params);
     case "network.poll":
@@ -1974,7 +2308,23 @@ chrome.runtime.onInstalled.addListener(() => void syncTimezone().catch(() => {})
 chrome.runtime.onStartup.addListener(() => void syncTimezone().catch(() => {}));
 chrome.action.onClicked.addListener(connect);
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id) return false;
+  if (sender?.id !== chrome.runtime.id) return false;
+  if (overlayController.handleRuntimeMessage(message, sender, sendResponse)) {
+    return true;
+  }
+  if (message?.type === KERNEL_COMMAND_TYPE) {
+    const scopeId = typeof message.scopeId === "string" && message.scopeId.trim()
+      ? message.scopeId.trim()
+      : "default";
+    void dispatchKernelCommand(message.command, message.params ?? {}, {
+      scopeId,
+      requestMeta: message.requestMeta ?? {},
+    }).then(
+      (result) => sendResponse({ ok: true, result }),
+      (error) => sendResponse({ ok: false, error: errorPayload(error, "command_error") }),
+    );
+    return true;
+  }
   if (typeof message?.type === "string" && message.type.startsWith("timezone.")) {
     void handleTimezoneMessage(message).then(
       (result) => sendResponse({ ok: true, result }),
@@ -2004,9 +2354,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   );
   return true;
 });
-chrome.tabs.onCreated.addListener((tab) => emitBrowserEvent("tab.created", publicTab(tab)));
+chrome.tabs.onCreated.addListener((tab) => {
+  overlayController.handleTabCreated(tab);
+  emitBrowserEvent("tab.created", publicTab(tab));
+});
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.url || changeInfo.status === "loading") pageSnapshotsByTabId.delete(tabId);
   emitBrowserEvent("tab.updated", {
     tabId,
     changeInfo: {
@@ -2019,14 +2371,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
   createdTabIds.delete(tabId);
-  pageSnapshotsByTabId.delete(tabId);
-  pageActionChains.delete(tabId);
+  axEngine.clearTab(tabId);
+  void cdpManager.detachTab(tabId, "tab_closed").catch(() => {});
+  overlayController.handleTabRemoved(tabId);
   const rawSession = rawSessions.get(rawSessionByTabId.get(tabId));
   if (rawSession) finishRawSession(rawSession, "detached", "tab_closed");
   markNetworkSessionDetached(tabId, "tab_closed");
   emitBrowserEvent("tab.removed", { tabId, ...removeInfo });
 });
-chrome.tabs.onActivated.addListener((activeInfo) => emitBrowserEvent("tab.activated", activeInfo));
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  overlayController.handleTabActivated(activeInfo);
+  emitBrowserEvent("tab.activated", activeInfo);
+});
 chrome.debugger?.onEvent?.addListener(handleDebuggerEvent);
 chrome.debugger?.onDetach?.addListener(handleDebuggerDetach);
+void overlayController.initialize({ attachTabListeners: false }).catch(() => {});
 connect();

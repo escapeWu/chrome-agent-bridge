@@ -29,10 +29,18 @@ function chromeHarness() {
   const nativeMessage = event();
   const debuggerEvent = event();
   const debuggerDetach = event();
+  const responseWaiters = new Map();
   const port = {
     onMessage: nativeMessage,
     onDisconnect: event(),
-    postMessage(message) { nativeMessages.push(message); },
+    postMessage(message) {
+      nativeMessages.push(message);
+      if (typeof message?.id === "string" && responseWaiters.has(message.id)) {
+        const resolve = responseWaiters.get(message.id);
+        responseWaiters.delete(message.id);
+        resolve(message);
+      }
+    },
   };
   const passiveEvent = () => event();
   const chrome = {
@@ -69,17 +77,28 @@ function chromeHarness() {
       onDetach: debuggerDetach,
     },
   };
-  return { chrome, debuggerCalls, debuggerDetach, gates, nativeMessage, nativeMessages, port };
+  return { chrome, debuggerCalls, debuggerDetach, gates, nativeMessage, nativeMessages, responseWaiters, port };
 }
 
 function send(harness, id, method, params) {
   return harness.nativeMessage.listener({ type: "request", id, method, params }, harness.port);
 }
 
-async function request(harness, id, method, params) {
-  await send(harness, id, method, params);
-  await flush();
-  return harness.nativeMessages.find((message) => message.id === id);
+async function request(harness, id, method, params, timeoutMs = 5_000) {
+  const existing = harness.nativeMessages.find((message) => message.id === id);
+  if (existing) return existing;
+  const responsePromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      harness.responseWaiters.delete(id);
+      reject(new Error(`Timed out waiting for response to ${method} (${id})`));
+    }, timeoutMs);
+    harness.responseWaiters.set(id, (msg) => {
+      clearTimeout(timer);
+      resolve(msg);
+    });
+  });
+  send(harness, id, method, params);
+  return responsePromise;
 }
 
 function response(harness, id) {
@@ -330,6 +349,73 @@ test("lease parameters are bounded", async () => {
     const tooLong = await request(harness, "long", "network.start", { tabId: 1, leaseTtlMs: 2 * 60 * 60_000 });
     assert.equal(tooLong.error.code, "invalid_request");
     assert.equal(count(harness, "attach"), 0);
+  } finally {
+    restore();
+  }
+});
+
+test("persistent turn debuggers show up in debugger sessions, block raw attach while live, and release on turn.end or expiry", async () => {
+  const { harness, advance, restore } = await loadHarness();
+  // Provide minimal AX CDP responses so ax.state attaches a persistent turn debugger.
+  const origSendCommand = harness.chrome.debugger.sendCommand;
+  harness.chrome.debugger.sendCommand = async (target, method, params) => {
+    await origSendCommand(target, method, params);
+    if (method === "Page.getFrameTree") {
+      return { frameTree: { frame: { id: "F1", loaderId: "L1", url: "https://example.com/" }, childFrames: [] } };
+    }
+    if (method === "DOMSnapshot.captureSnapshot") {
+      return { documents: [], strings: [] };
+    }
+    if (method === "Accessibility.getFullAXTree") {
+      return { nodes: [{ nodeId: "1", role: { value: "RootWebArea" }, childIds: [] }] };
+    }
+    return {};
+  };
+  try {
+    const captured = await request(harness, "ax-1", "ax.state", { tabId: 55, scopeId: "lease-scope" });
+    assert.equal(captured.ok, true);
+    assert.equal(count(harness, "attach"), 1);
+
+    const listed = await request(harness, "list-turn", "debugger.sessions", { tabId: 55 });
+    assert.equal(listed.ok, true);
+    assert.equal(listed.result.sessions.length, 1);
+    const turnSession = listed.result.sessions[0];
+    assert.equal(turnSession.kind, "turn");
+    assert.match(turnSession.sessionId, /^turn_/);
+    assert.equal(turnSession.scopeId, "lease-scope");
+
+    // Raw attach is blocked while the turn lease is live.
+    const blocked = await request(harness, "raw-blocked", "raw.attach", { tabId: 55 });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error.code, "debugger_target_busy");
+    assert.equal(blocked.error.details.occupant.sessionId, turnSession.sessionId);
+    assert.equal(blocked.error.details.occupant.kind, "turn");
+
+    // Turn lease can be renewed via debugger.renew.
+    const renewed = await request(harness, "renew-turn", "debugger.renew", {
+      sessionId: turnSession.sessionId,
+      leaseTtlMs: 60_000,
+    });
+    assert.equal(renewed.ok, true);
+    assert.equal(renewed.result.lease.leaseTtlMs, 60_000);
+
+    // Once expired, raw.attach can cleanly reclaim the turn debugger.
+    advance(60_001);
+    const reclaimed = await request(harness, "raw-reclaim", "raw.attach", { tabId: 55 });
+    assert.equal(reclaimed.ok, true);
+    assert.equal(reclaimed.result.reclaimed.sessionId, turnSession.sessionId);
+    assert.equal(count(harness, "detach"), 1);
+
+    // Cleanly detach raw, attach another turn, and verify turn.end releases it immediately.
+    await request(harness, "raw-detach", "raw.detach", { sessionId: reclaimed.result.sessionId });
+    const captured2 = await request(harness, "ax-2", "ax.state", { tabId: 55, scopeId: "lease-scope-2" });
+    assert.equal(captured2.ok, true);
+    const ended = await request(harness, "end-2", "turn.end", { scopeId: "lease-scope-2" });
+    assert.equal(ended.ok, true);
+    assert.deepEqual(ended.result.detachedTabIds, [55]);
+
+    const afterEnd = await request(harness, "list-after", "debugger.sessions", { tabId: 55 });
+    assert.equal(afterEnd.result.sessions.length, 0);
   } finally {
     restore();
   }

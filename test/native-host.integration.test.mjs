@@ -153,5 +153,35 @@ test("native host forwards authenticated loopback RPC to the extension stream", 
   assert.equal(eventsPayload.result.events[0].event, "tab.updated");
   assert.equal(eventsPayload.result.events[0].data.tabId, 42);
 
+  // Verify large RPC payloads (> 1MB, up to 4MB) and kernel.execute timeout forwarding work.
+  const largeScript = `// ${"x".repeat(1_200_000)}\n1 + 1`;
+  const kernelPromise = fetch(`http://127.0.0.1:${runtime.port}/rpc`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${renewAuth.result.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      method: "kernel.execute",
+      params: { script: largeScript, scopeId: "big-scope", timeoutMs: 90_000 },
+    }),
+  });
+  const kernelRequest = await nextMessage((message) => message.type === "request" && message.method === "kernel.execute");
+  assert.equal(kernelRequest.params.scopeId, "big-scope");
+  assert.equal(kernelRequest.params.script.length, largeScript.length);
+  child.stdin.write(
+    encodeNativeMessage({
+      type: "response",
+      id: kernelRequest.id,
+      ok: true,
+      result: { scopeId: "big-scope", ok: true, value: 2, logs: [], displays: [], images: [] },
+    }),
+  );
+  const kernelResponse = await kernelPromise;
+  assert.equal(kernelResponse.status, 200);
+  const kernelJson = await kernelResponse.json();
+  assert.equal(kernelJson.ok, true);
+  assert.equal(kernelJson.result.value, 2);
+
   child.stdin.end();
 });

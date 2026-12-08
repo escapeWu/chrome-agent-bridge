@@ -22,6 +22,7 @@ test("extension manifest requests only the documented capability set", async () 
     "activeTab",
     "debugger",
     "nativeMessaging",
+    "offscreen",
     "scripting",
     "storage",
     "tabs",
@@ -29,7 +30,9 @@ test("extension manifest requests only the documented capability set", async () 
   assert.equal(manifest.permissions.includes("cookies"), false);
   assert.equal(manifest.permissions.includes("history"), false);
   assert.equal(manifest.permissions.includes("debugger"), true);
+  assert.equal(manifest.permissions.includes("offscreen"), true);
   assert.deepEqual(manifest.host_permissions, ["<all_urls>"]);
+  assert.deepEqual(manifest.sandbox, { pages: ["js-kernel.html"] });
 
   const expectedIcons = {
     16: "icons/icon16.png",
@@ -42,8 +45,38 @@ test("extension manifest requests only the documented capability set", async () 
   assert.equal(manifest.action.default_popup, "popup.html");
 
   await Promise.all(
-    [...Object.values(expectedIcons), "popup.html", "popup.css", "popup.js"].map(
+    [
+      ...Object.values(expectedIcons),
+      "popup.html",
+      "popup.css",
+      "popup.js",
+      "offscreen.html",
+      "js-kernel-host.html",
+      "js-kernel.html",
+      "content/agent-overlay.js",
+      "engine/ax-diff.js",
+      "engine/cdp-manager.js",
+      "engine/ax-engine.js",
+      "engine/screenshot-engine.js",
+      "engine/locator-engine.js",
+      "engine/action-engine.js",
+      "engine/overlay-controller.js",
+      "kernel/protocol.js",
+      "kernel/repl-runtime.js",
+      "kernel/sandbox-kernel.js",
+      "kernel/kernel-host.js",
+      "kernel/offscreen.js",
+    ].map(
       (filePath) => fs.access(path.join(root, "extension", filePath)),
     ),
   );
+});
+
+test("sandbox CSP permits blob Workers and eval for the js-kernel REPL", async () => {
+  const fs = await import("node:fs/promises");
+  const manifest = JSON.parse(await fs.readFile(new URL("../extension/manifest.json", import.meta.url), "utf8"));
+  const csp = manifest.content_security_policy?.sandbox ?? "";
+  assert.match(csp, /worker-src blob:/);
+  assert.match(csp, /'unsafe-eval'/);
+  assert.match(csp, /connect-src 'none'/);
 });

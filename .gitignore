@@ -6,3 +6,4 @@ dist/
 .chrome-agent-bridge/
 work/
 .playwright-cli/
+.pi/

@@ -22,11 +22,11 @@ const BROWSER_BOUND_TOOLS = new Set([
   "browser_activate_tab",
   "browser_close_tab",
   "browser_navigate",
-  "browser_snapshot",
-  "browser_screenshot",
-  "browser_act",
-  "browser_click",
-  "browser_fill",
+  "browser_js_execute",
+  "browser_js_reset",
+  "browser_ax_state",
+  "browser_ax_action",
+  "browser_end_turn",
   "browser_watch_events",
   "browser_network_start",
   "browser_cdp_attach",
@@ -84,8 +84,20 @@ export function createBridgeServer(options = {}) {
                   ? "Another session holds this tab; details.occupant says who. If it is yours, pass its session ID. Otherwise retry after details.retryAfterMs: an idle, expired lease is taken over automatically. Use browser_debugger_recover only with user approval."
                   : code === "debugger_session_mismatch"
                   ? "Pass the session ID that currently holds the tab (see details.occupant), or omit debuggerSessionId when this task holds none."
-                  : code === "snapshot_id_required" || code === "stale_ref"
-                  ? "Take a fresh browser_snapshot and pass its snapshotId with the ref."
+                  : code === "ax_target_not_found"
+                  ? "Capture a fresh accessibility tree with browser_ax_state (or tab.ax.write() in browser_js_execute) and retry with a current element_index."
+                  : code === "ax_value_not_settable"
+                  ? "This element does not support set_value. Use click, type_text, or a locator action instead."
+                  : code === "ax_secondary_action_unavailable"
+                  ? "Inspect actions=[...] for this element in browser_ax_state and retry with an available secondary action."
+                  : code === "kernel_timeout"
+                  ? "The JS REPL script timed out and its sandboxed worker was terminated (variables in this scope were reset). Reduce script work or increase timeoutMs and retry."
+                  : code === "kernel_busy"
+                  ? "Wait for the active browser_js_execute call on this scopeId to finish, use another scopeId, or call browser_js_reset."
+                  : code === "locator_timeout"
+                  ? "Verify the selector against browser_ax_state or increase timeoutMs."
+                  : code === "confirmation_required"
+                  ? "Obtain explicit user confirmation, then retry with confirmed=true."
                   : code === "bridge_offline"
                   ? "Ensure the unpacked extension and native host are installed, reload the extension, then retry."
                   : code === "unauthorized"
@@ -291,118 +303,253 @@ export function createBridgeServer(options = {}) {
     async (input) => asText(await callBridge("tabs.navigate", input)),
   );
 
-  tool(
-    "browser_snapshot",
-    {
-      title: "Snapshot page",
-      description:
-        "Read visible page text plus semantic interactive elements with short-lived refs. Use a ref with browser_act, then take a fresh snapshot after every action.",
-      inputSchema: {
-        tabId: z.number().int().nonnegative(),
-        maxChars: z.number().int().min(1_000).max(50_000).optional().default(30_000),
-      },
-    },
-    async (input) => asText(await callBridge("page.snapshot", input)),
-  );
+  const scopeIdSchema = z
+    .string()
+    .min(1)
+    .max(100)
+    .optional()
+    .default("default")
+    .describe("Persistent turn/REPL scope identifier; variables, incremental AX diff state, and turn debugger attachments persist per scopeId.");
+
+  const optionalDebuggerSessionId = z
+    .string()
+    .min(20)
+    .max(120)
+    .optional()
+    .describe("Raw CDP or network session ID this task holds on the tab. Pass to reuse that attachment without detaching it; omit otherwise.");
+
+  const screenshotClipSchema = z
+    .object({
+      x: z.number(),
+      y: z.number(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+      scale: z.number().positive().optional(),
+    })
+    .optional()
+    .describe("Optional CSS pixel clip rectangle to capture (supports captureBeyondViewport).");
+
+  const axActionSchema = z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("click"),
+      element_index: z.number().int().positive().optional().describe("1-based AX element index from browser_ax_state."),
+      point: z.tuple([z.number(), z.number()]).optional().describe("Viewport [x, y] coordinates when not targeting an element_index."),
+      mouse_button: z.enum(["left", "right", "middle", "back", "forward"]).optional(),
+      click_count: z.number().int().min(1).max(10).optional(),
+      key: z.union([z.string().min(1).max(100), z.array(z.string().min(1).max(100)).min(1)]).optional().describe("Modifier key(s) held during click."),
+      durationMs: z.number().min(0).max(10_000).optional(),
+      force: z.boolean().optional(),
+      confirmed: z.boolean().optional(),
+    }),
+    z.object({
+      kind: z.literal("set_value"),
+      element_index: z.number().int().positive().describe("1-based AX element index of an editable/selectable control."),
+      value: z.union([z.string().max(100_000), z.number(), z.boolean()]),
+    }),
+    z.object({
+      kind: z.literal("type_text"),
+      element_index: z.number().int().positive().optional().describe("Optional 1-based AX element index to focus before typing."),
+      text: z.string().max(100_000),
+    }),
+    z.object({
+      kind: z.literal("paste"),
+      element_index: z.number().int().positive().optional().describe("Optional 1-based AX element index to focus before pasting."),
+      text: z.string().max(100_000),
+      format: z.enum(["text", "md", "html"]).optional().default("text"),
+    }),
+    z.object({
+      kind: z.literal("press_key"),
+      element_index: z.number().int().positive().optional().describe("Optional 1-based AX element index to focus before pressing."),
+      key: z.union([z.string().min(1).max(100), z.array(z.string().min(1).max(100)).min(1)]).describe("Key or chord (e.g. 'Enter', 'ControlOrMeta+a', 'Shift+Tab')."),
+      durationMs: z.number().min(0).max(10_000).optional(),
+    }),
+    z.object({
+      kind: z.literal("scroll"),
+      element_index: z.number().int().positive().optional().describe("Optional 1-based AX element index to scroll over."),
+      point: z.tuple([z.number(), z.number()]).optional().describe("Optional [x, y] viewport point to scroll over."),
+      direction: z.enum(["up", "down", "left", "right"]),
+      pages: z.number().positive().max(20).optional().default(1),
+    }),
+    z.object({
+      kind: z.literal("drag"),
+      from: z.union([z.number().int().positive(), z.tuple([z.number(), z.number()])]).describe("Start element_index or [x, y] viewport coordinate."),
+      to: z.union([z.number().int().positive(), z.tuple([z.number(), z.number()])]).describe("End element_index or [x, y] viewport coordinate."),
+      steps: z.number().int().min(1).max(64).optional(),
+      stepDelayMs: z.number().min(0).max(1_000).optional(),
+    }),
+    z.object({
+      kind: z.literal("select_text"),
+      element_index: z.number().int().positive().optional().describe("Optional 1-based AX element index scoping the text search."),
+      text: z.string().min(1).max(10_000),
+      prefix: z.string().max(1_000).optional(),
+      suffix: z.string().max(1_000).optional(),
+      selection_type: z.enum(["text", "cursor_before", "cursor_after"]).optional().default("text"),
+    }),
+    z.object({
+      kind: z.literal("perform_secondary_action"),
+      element_index: z.number().int().positive(),
+      action: z.string().min(1).max(100).describe("Secondary AX action name from actions=[...] (e.g. 'Expand' or 'Collapse')."),
+    }),
+  ]);
 
   tool(
-    "browser_screenshot",
+    "browser_js_execute",
     {
-      title: "Screenshot page",
-      description: "Capture the visible viewport of a Chrome tab. This activates the tab.",
-      inputSchema: { tabId: z.number().int().nonnegative() },
+      title: "Execute stateful browser JS",
+      description:
+        "Execute JavaScript in a persistent per-scope sandboxed REPL (js-kernel, MV3 offscreen + sandboxed Web Worker). Variables persist across calls in the same scopeId. Pre-bound globals: `browser`, `tabs`, `tab` (when tabId is passed), `tab.ax.{get,write,click,setValue,typeText,paste,pressKey,scroll,drag,selectText,performSecondaryAction}`, chainable Playwright-style `tab.locator(selector)`, coordinate `tab.cua.*`, `tab.cdp.call`, `tab.screenshot`/`tab.writeScreenshot`, `display`/`nodeRepl.write`. Prefer batching multi-step actions + `await tab.ax.write()` in one call. Any emitted screenshots are returned as native MCP image blocks.",
+      inputSchema: {
+        script: z.string().min(1).max(200_000).describe("Async JavaScript snippet to evaluate in the persistent REPL scope."),
+        scopeId: scopeIdSchema,
+        tabId: z.number().int().nonnegative().optional().describe("Optional default tab ID bound to the `tab` global for this call."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(100)
+          .max(115_000)
+          .optional()
+          .default(60_000)
+          .describe("Maximum execution duration in milliseconds before the sandboxed worker is terminated."),
+        debuggerSessionId: optionalDebuggerSessionId,
+        waitForCursorArrival: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("When true, waits for the visual agent cursor animation to arrive on observed foreground tabs before dispatching clicks/scrolls."),
+      },
     },
     async (input) => {
-      const result = await callBridge("page.screenshot", input);
-      const match = /^data:image\/png;base64,(.+)$/.exec(result.dataUrl || "");
-      if (!match) throw new Error("Extension returned an invalid PNG screenshot");
+      const result = await callBridge("kernel.execute", input, {
+        timeoutMs: Math.min(125_000, (input.timeoutMs ?? 60_000) + 5_000),
+      });
+      const images = Array.isArray(result?.images) ? result.images : [];
+      const summary = {
+        scopeId: result.scopeId,
+        ok: result.ok === true,
+        ...(result.value !== undefined ? { value: result.value } : {}),
+        logs: Array.isArray(result.logs) ? result.logs : [],
+        displays: Array.isArray(result.displays) ? result.displays : [],
+        images: images.map(({ data, ...meta }) => ({
+          ...meta,
+          mimeType: meta.mimeType || "image/jpeg",
+          bytes: typeof data === "string" ? Math.floor((data.length * 3) / 4) : 0,
+        })),
+      };
+      if (images.length === 0) {
+        return asText(summary);
+      }
       return {
         content: [
-          { type: "text", text: `Captured Chrome tab ${result.tabId}.` },
-          { type: "image", data: match[1], mimeType: "image/png" },
+          { type: "text", text: JSON.stringify(summary, null, 2) },
+          ...images
+            .filter((img) => typeof img?.data === "string" && img.data.length > 0)
+            .map((img) => ({
+              type: "image",
+              data: img.data,
+              mimeType: img.mimeType || "image/jpeg",
+            })),
         ],
+        structuredContent: summary,
       };
     },
   );
 
   tool(
-    "browser_act",
+    "browser_js_reset",
     {
-      title: "Act on page element",
+      title: "Reset browser JS REPL scope",
       description:
-        "Perform one atomic high-level action. Prefer a ref plus snapshotId from the latest browser_snapshot. Clicks run a complete CDP mouse sequence inside one request; press supports common navigation keys; select is for native <select> controls.",
+        "Terminate and reset a persistent JS REPL scope (scopeId), clearing its JS variables, detaching its turn-scoped CDP debugger attachments, clearing AX diff state, and hiding overlays.",
+      inputSchema: {
+        scopeId: scopeIdSchema,
+      },
+    },
+    async (input) => asText(await callBridge("kernel.reset", input)),
+  );
+
+  tool(
+    "browser_ax_state",
+    {
+      title: "Get accessibility state and/or screenshot",
+      description:
+        "Capture a compact indexed Accessibility Tree (with automatic incremental diffing per scopeId + tabId) and/or a background CDP screenshot without stealing tab or window focus.",
       inputSchema: {
         tabId: z.number().int().nonnegative(),
-        kind: z.enum(["click", "fill", "press", "select"]),
-        ref: z.string().regex(/^e\d+$/).optional().describe("Short-lived ref from the latest browser_snapshot on the same tab."),
-        snapshotId: z
-          .string()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe("Required with ref: the snapshotId returned by the browser_snapshot that produced the ref."),
-        selector: z.string().min(1).max(2_000).optional().describe("Compatibility fallback when no snapshot ref is available."),
-        value: z.string().max(100_000).optional().describe("Required for fill; accepted as one value for select."),
-        values: z.array(z.string().max(1_000)).min(1).max(100).optional().describe("Values or labels for native select."),
-        key: z.string().min(1).max(40).optional().describe("Required for press, for example ArrowDown, Enter, Escape, Tab, or a single character."),
-        debuggerSessionId: z
-          .string()
-          .min(20)
-          .max(120)
-          .optional()
-          .describe("Raw or network session ID this task holds on the tab. Required when the tab has a live debugger lease; omit otherwise."),
+        content: z.enum(["state", "screenshot", "both"]).optional().default("state"),
+        disableDiffing: z.boolean().optional().default(false).describe("Force a full Accessibility Tree render instead of an incremental diff."),
+        format: z.enum(["jpeg", "png"]).optional().default("jpeg"),
+        quality: z.number().int().min(1).max(100).optional().default(80),
+        fullPage: z.boolean().optional().default(false),
+        clip: screenshotClipSchema,
+        scopeId: scopeIdSchema,
+        debuggerSessionId: optionalDebuggerSessionId,
+      },
+    },
+    async (input) => {
+      const result = await callBridge("ax.state", input);
+      if (typeof result?.data === "string" && result.data.length > 0) {
+        const { data, ...meta } = result;
+        const mimeType = meta.mimeType || (input.format === "png" ? "image/png" : "image/jpeg");
+        const structured = { ...meta, mimeType, hasScreenshot: true };
+        return {
+          content: [
+            { type: "text", text: JSON.stringify(structured, null, 2) },
+            { type: "image", data, mimeType },
+          ],
+          structuredContent: structured,
+        };
+      }
+      return asText(result);
+    },
+  );
+
+  tool(
+    "browser_ax_action",
+    {
+      title: "Perform accessibility action",
+      description:
+        "Perform one semantic Accessibility Tree / CDP action (click, set_value, type_text, paste, press_key, scroll, drag, select_text, or perform_secondary_action) targeting an element_index from browser_ax_state or [x, y] viewport coordinates.",
+      inputSchema: {
+        tabId: z.number().int().nonnegative(),
+        action: axActionSchema,
+        scopeId: scopeIdSchema,
+        debuggerSessionId: optionalDebuggerSessionId,
         confirmed: z
           .boolean()
           .optional()
           .default(false)
           .describe("Set true only after explicit user confirmation for a potentially submitting click."),
-      },
-    },
-    async (input) => asText(await callBridge("page.act", input)),
-  );
-
-  tool(
-    "browser_click",
-    {
-      title: "Click page element",
-      description: "Compatibility selector-based click. New workflows should use browser_snapshot refs with browser_act.",
-      inputSchema: {
-        tabId: z.number().int().nonnegative(),
-        selector: z.string().min(1).max(2_000),
-        debuggerSessionId: z
-          .string()
-          .min(20)
-          .max(120)
-          .optional()
-          .describe("Raw or network session ID this task holds on the tab. Required when the tab has a live debugger lease; omit otherwise."),
-        confirmed: z
+        waitForCursorArrival: z
           .boolean()
           .optional()
           .default(false)
-          .describe("Set true only after the user explicitly confirms a potentially submitting click."),
+          .describe("Wait for visual agent cursor arrival on observed foreground tabs before dispatching pointer input."),
       },
     },
-    async (input) => asText(await callBridge("page.click", input)),
+    async (input) => asText(await callBridge("ax.action", input)),
   );
 
   tool(
-    "browser_fill",
+    "browser_end_turn",
     {
-      title: "Fill page field",
-      description: "Compatibility selector-based fill. New workflows should use browser_snapshot refs with browser_act.",
+      title: "End browser turn",
+      description:
+        "Explicitly end a browser turn/scope: detach persistent turn-scoped CDP debugger attachments, clear AX diff state, hide the visual agent cursor overlay, and finalize or restore tab favicon status badges.",
       inputSchema: {
-        tabId: z.number().int().nonnegative(),
-        selector: z.string().min(1).max(2_000),
-        value: z.string().max(100_000),
-        debuggerSessionId: z
-          .string()
-          .min(20)
-          .max(120)
+        scopeId: scopeIdSchema,
+        deliverableTabIds: z
+          .array(z.number().int().nonnegative())
           .optional()
-          .describe("Raw or network session ID this task holds on the tab. Required when the tab has a live debugger lease; omit otherwise."),
+          .default([])
+          .describe("Tab IDs to keep marked with a green deliverable favicon badge."),
+        handoffTabIds: z
+          .array(z.number().int().nonnegative())
+          .optional()
+          .default([])
+          .describe("Tab IDs to mark with an amber handoff favicon badge for user follow-up."),
       },
     },
-    async (input) => asText(await callBridge("page.fill", input)),
+    async (input) => asText(await callBridge("turn.end", input)),
   );
 
   tool(

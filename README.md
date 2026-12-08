@@ -10,8 +10,8 @@ Chrome Agent Bridge connects MCP-compatible Agents to the user's existing Google
 
 The project provides:
 
-- semantic page snapshots and atomic click, fill, key, and select actions;
-- tab navigation, screenshots, and lifecycle monitoring;
+- persistent turn-scoped CDP page control with incremental Accessibility Tree diffing, Playwright-style isolated-world locators, multi-layer AX/coordinate actions, and a sandboxed stateful JS REPL (`js-kernel`) for multi-step batching;
+- background CDP screenshots (without stealing window focus), visual agent cursor overlays, favicon status badges, tab navigation, profile launching, and lifecycle monitoring;
 - sanitized network monitoring plus an explicit unrestricted Raw CDP channel;
 - script collection, debugging, source-map, performance, and opt-in deep-network analysis;
 - local JavaScript, binary, protocol, and WebAssembly analysis that does not require Chrome.
@@ -24,10 +24,12 @@ This is a clean-room, MIT-licensed implementation. It does not contain or redist
 
 ```text
 Agent → MCP server → authenticated loopback RPC → Native Messaging host
-      → Chrome extension → tabs / scripting / screenshots / sanitized network tools / Raw CDP
+      → Chrome extension → offscreen sandboxed JS REPL (js-kernel)
+                         → persistent turn CDP (AX diff, locators, actions, background screenshots, cursor overlay)
+                         → tabs / sanitized network tools / Raw CDP
 ```
 
-The browser MCP surface has two levels. The default tools list, navigate, watch, snapshot, screenshot, act on semantic element refs, and monitor sanitized request lifecycle metadata. The explicit Raw CDP tools attach to one tab and forward arbitrary CDP methods, params, results, target sessions, and events without field sanitization. A sanitized network projection can reuse the same Raw attachment when an Agent needs Raw commands without exposing Raw network events to its context.
+The browser MCP surface has two levels. The default `browser` tools manage profiles, instances, tabs, navigation, lifecycle events, and ChatGPT-pattern page control: a persistent per-scope sandboxed JavaScript REPL (`browser_js_execute` / `browser_js_reset`) for batching multi-step workflows, direct Accessibility Tree and background CDP screenshot capture (`browser_ax_state`), direct AX/CDP actions (`browser_ax_action`), and explicit turn teardown (`browser_end_turn`). The explicit Raw CDP tools attach to one tab and forward arbitrary CDP methods, params, results, target sessions, and events without field sanitization. Persistent turn debuggers and sanitized network projections can coexist with and reuse an active Raw attachment on the same tab.
 
 Version 0.8 also provides clean-room local JavaScript, binary, protocol, source-map, and WASM analysis plus high-level script, debugger, profiler, trace, and opt-in deep-network projections over the existing Raw connection. These additions require no proxy, second browser, privileged service, ADB, Frida, native reverse-engineering suite, WABT, or Binaryen. See the [analysis tool catalog](./docs/analysis-tools.md).
 
@@ -35,7 +37,7 @@ Version 0.8 also provides clean-room local JavaScript, binary, protocol, source-
 
 ## Reference projects and specifications
 
-- [OpenClaw Browser plugin](https://github.com/openclaw/openclaw/tree/3d707a9b963b91134d01b204638f87841a50787b/extensions/browser) — informed the semantic `snapshot → ref → act → snapshot` contract, interactive-role coverage, and actionability checks. OpenClaw is MIT-licensed, but it is not bundled, forked, or required at runtime.
+- [OpenClaw Browser plugin](https://github.com/openclaw/openclaw/tree/3d707a9b963b91134d01b204638f87841a50787b/extensions/browser) — informed earlier v0.7 semantic actionability ideas (since superseded by the clean-room persistent CDP / AX diff / locator / JS REPL engine). OpenClaw is MIT-licensed, and is not bundled, forked, or required at runtime.
 - [JSHookMCP](https://github.com/vmoranv/jshookmcp) — its public tool catalog was reviewed to identify useful analysis capabilities that could run without its browser, proxy, daemon, ADB, Frida, or native reverse-engineering services. The selected capabilities were independently reimplemented from public language and protocol specifications. JSHookMCP is AGPL-licensed; none of its source code is copied or bundled here.
 - [Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) — provides the MCP server transport and tool registration API used by the local Agent bridge.
 - [Chrome Extensions](https://developer.chrome.com/docs/extensions/) and the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) — define the public browser, Native Messaging, debugger, page, network, runtime, and profiler contracts used by the implementation.
@@ -97,11 +99,11 @@ Agents can use this section as an installation and connection checklist:
 6. Install and enable the paired `chrome-agent-control` Skill. Do not treat MCP configuration alone as a complete Agent installation.
 7. Call `browser_status`, then `browser_list_tabs`. Do not begin browser actions until the bridge reports connected.
 
-For page interaction, take `browser_snapshot`, act once with `browser_act` using a returned ref and that snapshot's `snapshotId`, then take a new snapshot and verify. Refs are deliberately short-lived and invalidated after an action or navigation. A high-level click performs its full CDP mouse sequence atomically inside the extension; do not split `mouseMoved`, `mousePressed`, and `mouseReleased` across Raw MCP calls. For tab monitoring, call `browser_watch_events` with the previous cursor and, when useful, a specific `tabId`. Start sanitized request monitoring before the intended UI action, page through `browser_network_poll`, and always finish with `browser_network_stop`. When Raw commands and a safe network summary are both required, attach Raw with `captureEvents=false` and pass its session ID to `browser_network_start` as `rawSessionId`; this shares one Chrome debugger attachment. Do not fall back to Resource Timing or page-level fetch/XHR hooks merely because the page's performance buffer is full.
+For page interaction, prefer `browser_js_execute` with a persistent `scopeId` and `tabId` to batch multiple actions and finish with `await tab.ax.write()` in one call—taking advantage of stateful variables across turns, deferred page-load settling, and automatic incremental `~`/`+`/removed-range Accessibility Tree diffs. Inside the REPL, use `tab.ax.*` by default, `tab.locator(selector)` for repetitive structured DOM tasks, or `tab.ax.write("screenshot")` + `tab.cua.*` / `tab.cdp.call` when visual or coordinate precision is needed. Use `browser_ax_state` and `browser_ax_action` for quick one-shot inspection or actions, call `browser_js_reset` if a scope needs a clean worker, and always call `browser_end_turn` when finished to detach persistent turn debuggers, hide the cursor overlay, and finalize tab favicon badges. For tab monitoring, call `browser_watch_events` with the previous cursor and, when useful, a specific `tabId`. Start sanitized request monitoring before the intended UI action, page through `browser_network_poll`, and always finish with `browser_network_stop`. When Raw commands and a safe network summary are both required, attach Raw with `captureEvents=false` and pass its session ID to `browser_network_start` as `rawSessionId`; this shares one Chrome debugger attachment. Do not fall back to Resource Timing or page-level fetch/XHR hooks merely because the page's performance buffer is full.
 
-Raw and network sessions hold their tab under an idle lease (default 5 minutes, configurable per session with `leaseTtlMs`). Valid calls renew it, and in-flight commands or waiting long polls keep it. An expired, idle lease is taken over only when another request needs the tab, so a task that exits without detaching no longer blocks others indefinitely. A `debugger_target_busy` error names the current holder, its expiry, and a retry delay. `browser_debugger_sessions` lists holders, `browser_debugger_renew` extends a lease, and `browser_debugger_recover` releases a stuck attachment, guarded by `expectedSessionId` and, for a live lease, `confirmed=true`. Page actions pass `snapshotId` with a ref, and pass `debuggerSessionId` when the task holds a lease on the tab; they never borrow another task's attachment.
+Raw, network, and persistent turn-scoped page-control sessions hold their tab under an idle lease (default 5 minutes, configurable per Raw/network session with `leaseTtlMs`). Valid calls renew it, and in-flight commands or waiting long polls keep it. An expired, idle lease is taken over only when another request needs the tab, so a task that exits without detaching no longer blocks others indefinitely. A `debugger_target_busy` error names the current holder, its expiry, and a retry delay. `browser_debugger_sessions` lists holders, `browser_debugger_renew` extends a lease, and `browser_debugger_recover` releases a stuck attachment, guarded by `expectedSessionId` and, for a live lease, `confirmed=true`. When a task already holds a Raw or network lease on a tab, pass its `sessionId` as `debuggerSessionId` to `browser_js_execute`, `browser_ax_state`, or `browser_ax_action` to reuse that attachment seamlessly; they never borrow another task's attachment.
 
-Never submit forms, purchase, publish, delete, send messages, or change permissions without the user's explicit approval. The high-level fill tool rejects password fields, but Raw CDP bypasses those high-level guardrails and may expose cookies, storage, credentials, and private page content.
+Never enter credentials, submit forms, purchase, publish, delete, send messages, or change permissions without the user's explicit approval. Password fields are not artificially blocked by `set_value` or `fill`, so explicit user confirmation is required before entering credentials; Raw CDP likewise has unrestricted tab access and may expose cookies, storage, credentials, and private page content.
 
 ## Connect an MCP agent
 
@@ -186,7 +188,8 @@ One MCP entry can drive several Chrome profiles or `--user-data-dir` instances o
 ```text
 browser_list_instances        → [{ instanceId: "inst_3f9a…", label: "Work", reachable, tabCount }, …]
 browser_list_tabs  { browser: "Work" }
-browser_snapshot   { browser: "inst_3f9a…", tabId }
+browser_ax_state   { browser: "inst_3f9a…", tabId }
+browser_js_execute { browser: "inst_3f9a…", tabId, script: "await tab.ax.write()" }
 browser_cdp_attach { browser: "Work", tabId }  → sessionId "inst_3f9a…~raw_…"
 browser_cdp_send   { sessionId, … }            → no browser needed; the session names it
 ```
@@ -292,22 +295,24 @@ It is a JavaScript-level override only. It does not change the operating system 
 
 ## Tools
 
-The server exposes 100 tools: 23 browser primitives and 77 analysis tools grouped into three batches. The full names, prerequisites, exclusions, and recommended call chains are in [docs/analysis-tools.md](./docs/analysis-tools.md).
+The server exposes 102 tools: 25 browser primitives and 77 analysis tools grouped across the six functional tool groups. The full names, prerequisites, exclusions, and recommended call chains for analysis tools are in [docs/analysis-tools.md](./docs/analysis-tools.md).
 
 Browser primitives:
 
-- `browser_list_instances`
 - `browser_status`
+- `browser_list_instances`
+- `browser_list_profiles`
+- `browser_launch_profile`
 - `browser_list_tabs`
 - `browser_open_tab`
 - `browser_activate_tab`
 - `browser_close_tab`
 - `browser_navigate`
-- `browser_snapshot`
-- `browser_screenshot`
-- `browser_act`
-- `browser_click`
-- `browser_fill`
+- `browser_js_execute`
+- `browser_js_reset`
+- `browser_ax_state`
+- `browser_ax_action`
+- `browser_end_turn`
 - `browser_watch_events`
 - `browser_network_start`
 - `browser_network_poll`
@@ -320,7 +325,7 @@ Browser primitives:
 - `browser_debugger_renew`
 - `browser_debugger_recover`
 
-Prefer `browser_snapshot → browser_act(ref, snapshotId) → browser_snapshot`. `browser_click` and `browser_fill` remain selector-based compatibility tools.
+Prefer `browser_js_execute` to batch multi-step interactions and `await tab.ax.write()` captures in one turn, use `browser_ax_state` / `browser_ax_action` for quick one-shot inspection or actions, and call `browser_end_turn` when finished. The legacy DOM page-control tools (`browser_snapshot`, `browser_screenshot`, `browser_act`, `browser_click`, `browser_fill`) are deprecated and removed.
 
 Analysis groups:
 
@@ -338,9 +343,11 @@ Local analysis does not require Chrome. Raw-backed analysis starts from `browser
 - The token is stored in `~/.chrome-agent-bridge/auth.json` with user-only permissions. It has no automatic expiry and remains valid until the user selects **Renew** in the extension popup.
 - Runtime connection data is stored separately in `~/.chrome-agent-bridge/runtime.json`; it does not contain the token. It records the reachable `hosts` list so a client can only target an operator-declared address.
 - Renewing the token atomically replaces the local credential and immediately rejects the previous token.
-- Password inputs are rejected by `browser_fill`; Raw CDP commands are not restricted by that check.
+- The extension manifest requests `offscreen` and declares `sandbox: { pages: ["js-kernel.html"] }` so `browser_js_execute` evaluates scripts inside an opaque-origin sandboxed Web Worker isolated from extension APIs and page DOM; `cookies` and `history` permissions remain absent.
+- Password inputs are no longer artificially blocked by `set_value` or `fill`; Agents must require explicit user confirmation before entering credentials, submitting forms, purchasing, publishing, deleting, sending messages, or changing permissions.
 - Browser-internal URLs cannot be inspected or scripted.
-- The default high-level tools do not read cookies, saved passwords, local storage, or session storage. Raw CDP can access data exposed by Chrome's CDP implementation.
+- Persistent turn-scoped CDP attachments enable focus emulation and OOPIF auto-attach while a turn is active, coexist with Raw/network leases, and detach automatically on `browser_end_turn`, `browser_js_reset`, or idle TTL expiry. The visual cursor overlay mounts on demand inside a Closed Shadow DOM (`pointer-events: none`, skipped on background/minimized tabs and print media) and hides on `browser_end_turn`.
+- The default high-level tools do not read browser cookies, saved passwords, local storage, or session storage unless explicitly scripted via page evaluation or Raw CDP. Raw CDP can access any data exposed by Chrome's CDP implementation.
 - Network monitoring uses Chrome's user-visible `debugger` permission and attaches only to the selected tab for the lifetime of a network session.
 - Network events contain lifecycle metadata only. Userinfo, URL fragments, headers, request bodies, response bodies, security details, and raw CDP request IDs are not returned. Query strings are removed by default and preserved only with explicit `urlMode="full"` because they may contain tokens or signatures.
 - Network sessions have bounded event and byte buffers, monotonically increasing cursors, tab isolation, and explicit stop/detach behavior.

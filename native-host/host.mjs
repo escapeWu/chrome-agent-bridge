@@ -105,8 +105,30 @@ async function handleAuthRequest(message) {
   }
 }
 
-function forwardToExtension(method, params) {
+const MAX_RPC_BODY_BYTES = 4_000_000;
+const MAX_EXTENSION_TIMEOUT_MS = 120_000;
+
+function resolveExtensionTimeoutMs(method, params, explicitTimeoutMs) {
+  let requested = explicitTimeoutMs;
+  if (requested == null && method === "kernel.execute") {
+    const scriptTimeout = Number(params?.timeoutMs);
+    requested = Number.isFinite(scriptTimeout) && scriptTimeout > 0
+      ? scriptTimeout + 5_000
+      : 65_000;
+  } else if (requested == null && (method === "network.poll" || method === "raw.poll")) {
+    const pollTimeout = Number(params?.timeoutMs);
+    if (Number.isFinite(pollTimeout) && pollTimeout > 0) {
+      requested = Math.max(DEFAULT_TIMEOUT_MS, pollTimeout + 5_000);
+    }
+  }
+  const parsed = Number(requested);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_TIMEOUT_MS;
+  return Math.max(1_000, Math.min(MAX_EXTENSION_TIMEOUT_MS, Math.round(parsed)));
+}
+
+function forwardToExtension(method, params, options = {}) {
   const id = String(nextRequestId++);
+  const timeoutMs = resolveExtensionTimeoutMs(method, params, options.timeoutMs);
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       pending.delete(id);
@@ -116,7 +138,7 @@ function forwardToExtension(method, params) {
       const error = new Error(`Extension request timed out: ${method}`);
       error.code = "extension_timeout";
       reject(error);
-    }, DEFAULT_TIMEOUT_MS);
+    }, timeoutMs);
 
     pending.set(id, { resolve, reject, timeout });
     sendNative({ type: "request", id, method, params });
@@ -370,7 +392,7 @@ async function handleRequest(request, response) {
   request.setEncoding("utf8");
   request.on("data", (chunk) => {
     body += chunk;
-    if (body.length > 1_000_000) request.destroy();
+    if (body.length > MAX_RPC_BODY_BYTES) request.destroy();
   });
   request.on("end", async () => {
     try {
@@ -383,7 +405,9 @@ async function handleRequest(request, response) {
       const result =
         payload.method === "events.poll"
           ? await pollEvents(payload.params ?? {})
-          : await forwardToExtension(payload.method, payload.params ?? {});
+          : await forwardToExtension(payload.method, payload.params ?? {}, {
+              timeoutMs: payload.timeoutMs,
+            });
       response.statusCode = 200;
       response.end(JSON.stringify({ ok: true, result }));
     } catch (error) {

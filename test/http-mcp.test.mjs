@@ -129,6 +129,16 @@ test("URL MCP exposes the same tools behind a bearer token", async (context) => 
   const browserTools = parseSse(await browserOnly.text()).result.tools.map((tool) => tool.name);
   assert.ok(browserTools.includes("browser_launch_profile"));
   assert.ok(browserTools.includes("browser_list_profiles"));
+  assert.ok(browserTools.includes("browser_js_execute"));
+  assert.ok(browserTools.includes("browser_js_reset"));
+  assert.ok(browserTools.includes("browser_ax_state"));
+  assert.ok(browserTools.includes("browser_ax_action"));
+  assert.ok(browserTools.includes("browser_end_turn"));
+  assert.equal(browserTools.includes("browser_snapshot"), false);
+  assert.equal(browserTools.includes("browser_screenshot"), false);
+  assert.equal(browserTools.includes("browser_act"), false);
+  assert.equal(browserTools.includes("browser_click"), false);
+  assert.equal(browserTools.includes("browser_fill"), false);
   assert.equal(browserTools.includes("understand_code"), false);
   assert.equal(browserTools.length, 15);
 
