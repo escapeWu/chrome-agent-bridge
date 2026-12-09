@@ -96,6 +96,10 @@ export function createBridgeServer(options = {}) {
                   ? "Wait for the active browser_js_execute call on this scopeId to finish, use another scopeId, or call browser_js_reset."
                   : code === "locator_timeout"
                   ? "Verify the selector against browser_ax_state or increase timeoutMs."
+                  : code === "managed_tab_limit_reached"
+                  ? "Too many bridge-created tabs are open in this profile and all hold active sessions. Close finished tabs with browser_close_tab or call browser_end_turn first."
+                  : code === "tab_not_owned"
+                  ? "Only tabs opened by Chrome Agent Bridge can be closed via browser_close_tab. Leave user-opened tabs intact."
                   : code === "confirmation_required"
                   ? "Obtain explicit user confirmation, then retry with confirmed=true."
                   : code === "bridge_offline"
@@ -284,7 +288,8 @@ export function createBridgeServer(options = {}) {
     "browser_close_tab",
     {
       title: "Close bridge-created Chrome tab",
-      description: "Close a tab only when it was created by Chrome Agent Bridge in the current extension session.",
+      description:
+        "Close a tab created by Chrome Agent Bridge (ownership persists across service-worker restarts; keeps the Chrome window alive if it is the sole tab).",
       inputSchema: { tabId: z.number().int().nonnegative() },
     },
     async (input) => asText(await callBridge("tabs.close", input)),

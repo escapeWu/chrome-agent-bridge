@@ -29,6 +29,77 @@ function send(type, payload = {}) {
   });
 }
 
+function formatIdleMinutes(minutes) {
+  if (minutes % 60 === 0) {
+    const hours = minutes / 60;
+    return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  }
+  return `${minutes} minutes`;
+}
+
+function startTabGuard(doc) {
+  const enabled = doc.querySelector("#tab-guard-enabled");
+  const ttlSelect = doc.querySelector("#tab-guard-ttl");
+  const maxSelect = doc.querySelector("#tab-guard-max");
+  const notice = doc.querySelector("#tab-guard-notice");
+
+  function setBusy(busy) {
+    enabled.disabled = busy;
+    ttlSelect.disabled = busy;
+    maxSelect.disabled = busy;
+  }
+
+  function render({ settings, idleTtlOptions, maxManagedTabsOptions, managedTabCount }) {
+    if (ttlSelect.options.length === 0) {
+      for (const minutes of idleTtlOptions) {
+        const option = doc.createElement("option");
+        option.value = String(minutes);
+        option.textContent = formatIdleMinutes(minutes);
+        ttlSelect.append(option);
+      }
+    }
+    if (maxSelect.options.length === 0) {
+      for (const count of maxManagedTabsOptions) {
+        const option = doc.createElement("option");
+        option.value = String(count);
+        option.textContent = count === 0 ? "Unlimited" : `${count} tabs`;
+        maxSelect.append(option);
+      }
+    }
+    enabled.checked = settings.enabled;
+    ttlSelect.value = String(settings.idleTtlMinutes);
+    maxSelect.value = String(settings.maxManagedTabs);
+    notice.textContent = `Tracking ${managedTabCount} bridge-created ${managedTabCount === 1 ? "tab" : "tabs"} in this profile.`;
+  }
+
+  async function save(patch) {
+    setBusy(true);
+    try {
+      const next = await send("tabGuard.set", { settings: patch });
+      render(next);
+      notice.textContent = `Saved. Tracking ${next.managedTabCount} bridge-created ${next.managedTabCount === 1 ? "tab" : "tabs"}.`;
+    } catch (error) {
+      notice.textContent = error instanceof Error ? error.message : "Could not save tab cleanup settings";
+      void send("tabGuard.get").then(render, () => {});
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  enabled.addEventListener("change", () => void save({ enabled: enabled.checked }));
+  ttlSelect.addEventListener("change", () => void save({ idleTtlMinutes: Number(ttlSelect.value) }));
+  maxSelect.addEventListener("change", () => void save({ maxManagedTabs: Number(maxSelect.value) }));
+  void send("tabGuard.get").then(
+    (state) => {
+      render(state);
+      setBusy(false);
+    },
+    () => {
+      notice.textContent = "Tab cleanup settings are unavailable.";
+    },
+  );
+}
+
 function startTimezone(doc) {
   const enabled = doc.querySelector("#timezone-enabled");
   const select = doc.querySelector("#timezone-id");
@@ -187,6 +258,7 @@ export function startPopup(doc = document, clipboard = navigator.clipboard) {
     }
   });
 
+  startTabGuard(doc);
   startTimezone(doc);
   void send("instance.get").then(setInstance, () => {});
   void send("auth.get").then(setConnected, setError);

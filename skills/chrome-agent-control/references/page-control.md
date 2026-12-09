@@ -51,7 +51,7 @@ browser_ax_action({ tabId, action: { kind: "press_key", element_index?: 7, key: 
 browser_end_turn({ scopeId?, deliverableTabIds?, handoffTabIds? })
 ```
 
-Always call `browser_end_turn` when finished (even after errors) so turn-scoped debuggers detach, the visual cursor hides, and tab favicon badges update or restore. Leave pre-existing tabs open; close only task-created tabs when requested.
+Always call `browser_end_turn` when finished (even after errors) so turn-scoped debuggers detach, the visual cursor hides, and tab favicon badges update or restore. Leave pre-existing user tabs open; always close tabs opened by your task with `browser_close_tab` once results are extracted (or on fallback/abort) so heavy pages do not accumulate in the browser profile. As a safety net, the extension also auto-closes idle bridge-created tabs (default 120 minutes) and caps concurrent bridge-created tabs per profile (default 6, evicting the oldest idle bridge tab while keeping user tabs and active debugger sessions untouched).
 
 ## Boundaries and recovery
 

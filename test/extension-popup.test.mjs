@@ -27,5 +27,15 @@ test("every element the popup script looks up exists in popup.html", async () =>
   assert.ok(wanted.length > 5);
   // A lookup that returns null would throw while the popup starts and take the token card down with it.
   assert.deepEqual(wanted.filter((id) => !present.has(id)), []);
-  for (const id of ["timezone-enabled", "timezone-id", "timezone-notice"]) assert.equal(present.has(id), true, id);
+  for (const id of [
+    "timezone-enabled",
+    "timezone-id",
+    "timezone-notice",
+    "tab-guard-enabled",
+    "tab-guard-ttl",
+    "tab-guard-max",
+    "tab-guard-notice",
+  ]) {
+    assert.equal(present.has(id), true, id);
+  }
 });

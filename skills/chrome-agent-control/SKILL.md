@@ -36,5 +36,5 @@ Treat the selected references as the authoritative Agent-facing tool contract. D
 - Ask for explicit confirmation immediately before entering credentials, submitting forms, sending messages, publishing, purchasing, deleting, or changing permissions.
 - Do not use Raw CDP to bypass confirmation or the user's authorized scope.
 - Inspect current state after a failure or no-op instead of repeating an action blindly.
-- Call `browser_end_turn` when finishing page control, and stop network / detach Raw CDP sessions in cleanup paths (including after errors) so turn debuggers, cursor overlays, and favicon badges are released cleanly.
+- Call `browser_end_turn` when finishing page control, close tabs you opened via `browser_close_tab` once finished (or on fallback/abort) to avoid tab/memory leaks, and stop network / detach Raw CDP sessions in cleanup paths (including after errors) so turn debuggers, cursor overlays, and favicon badges are released cleanly.
 - Treat response bodies, HAR files, authentication findings, debugger values, traces, and heap snapshots as sensitive. Do not echo or persist them beyond the authorized task.

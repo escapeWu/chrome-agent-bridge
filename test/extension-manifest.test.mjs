@@ -50,6 +50,7 @@ test("extension manifest requests only the documented capability set", async () 
       "popup.html",
       "popup.css",
       "popup.js",
+      "tab-guard.js",
       "offscreen.html",
       "js-kernel-host.html",
       "js-kernel.html",

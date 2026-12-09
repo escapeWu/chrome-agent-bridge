@@ -29,6 +29,7 @@ const allowedFiles = [
   "js-kernel-host.html",
   "js-kernel.html",
   "timezone.js",
+  "tab-guard.js",
   // The spoof script and every per-zone file the override registers.
   ...TIMEZONE_FILES,
   "content/agent-overlay.js",

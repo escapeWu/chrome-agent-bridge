@@ -1,4 +1,5 @@
 import { handleTimezoneMessage, syncTimezone } from "./timezone.js";
+import { createTabGuard } from "./tab-guard.js";
 import { CdpManager } from "./engine/cdp-manager.js";
 import { AxEngine } from "./engine/ax-engine.js";
 import { captureTabScreenshot } from "./engine/screenshot-engine.js";
@@ -48,7 +49,6 @@ let reconnectDelayMs = 1_000;
 let nextAuthRequestId = 1;
 let nextKernelRequestId = 1;
 let offscreenCreating = null;
-const createdTabIds = new Set();
 const pendingAuthRequests = new Map();
 const networkSessions = new Map();
 const networkSessionByTabId = new Map();
@@ -1432,6 +1432,7 @@ function touchLease(session) {
   session.lastUsedAt = now;
   const root = rootOf(session);
   if (root) root.lastUsedAt = now;
+  if (Number.isInteger(session?.tabId)) tabGuard.touchTab(session.tabId);
 }
 
 function leaseExpiresAt(root) {
@@ -2221,14 +2222,42 @@ function handleRawDebuggerDetach(source, reason) {
   return true;
 }
 
+function hasActiveTabSession(tabId) {
+  if (tabClaims.has(tabId) || pendingTurnAttachByTabId.has(tabId)) return true;
+  const root = rootSessionFor(tabId);
+  if (!root) return false;
+  return !leaseReclaimable(root);
+}
+
+const tabGuard = createTabGuard({
+  chromeApi: chrome,
+  hasActiveSession: hasActiveTabSession,
+  async onBeforeAutoReap(tabId, reason) {
+    const root = rootSessionFor(tabId);
+    if (root && leaseReclaimable(root)) {
+      await closeRootSession(root, "reclaimed", reason);
+    }
+  },
+  emitEvent: emitBrowserEvent,
+});
+
 async function dispatch(method, params) {
+  if (Number.isInteger(params?.tabId) && method !== "tabs.close") {
+    tabGuard.touchTab(params.tabId);
+  }
   switch (method) {
-    case "browser.status":
+    case "browser.status": {
+      const guard = await tabGuard.describe();
       return {
         connected: true,
         extensionVersion: chrome.runtime.getManifest().version,
         ...(await loadInstance()),
+        tabGuard: {
+          ...guard.settings,
+          managedTabCount: guard.managedTabCount,
+        },
       };
+    }
     case "tabs.list": {
       const tabs = await chrome.tabs.query({});
       return tabs
@@ -2236,24 +2265,30 @@ async function dispatch(method, params) {
         .map(publicTab);
     }
     case "tabs.create": {
+      await tabGuard.ensureSlotBeforeCreate();
       const tab = await chrome.tabs.create({ url: safeUrl(params.url || "about:blank"), active: params.active !== false });
-      if (Number.isInteger(tab.id)) createdTabIds.add(tab.id);
+      await tabGuard.registerTab(tab);
       return publicTab(tab);
     }
     case "tabs.close": {
       await requireTab(params.tabId);
-      if (!createdTabIds.has(params.tabId)) {
+      if (!(await tabGuard.isOwned(params.tabId))) {
         throw codedError("tab_not_owned", "Only tabs created by Chrome Agent Bridge can be closed");
       }
-      await chrome.tabs.remove(params.tabId);
-      createdTabIds.delete(params.tabId);
-      return { closed: true, tabId: params.tabId };
+      const outcome = await tabGuard.closeTabSafely(params.tabId, { reason: "explicit" });
+      return {
+        closed: true,
+        tabId: params.tabId,
+        ...(outcome.keptWindowAlive ? { keptWindowAlive: true } : {}),
+      };
     }
     case "tabs.activate":
       return activateTab(params.tabId);
     case "tabs.navigate": {
       await requireTab(params.tabId);
-      const updated = publicTab(await chrome.tabs.update(params.tabId, { url: safeUrl(params.url) }));
+      const targetUrl = safeUrl(params.url);
+      const updated = publicTab(await chrome.tabs.update(params.tabId, { url: targetUrl }));
+      tabGuard.touchTab(params.tabId, updated.url || targetUrl);
       if (params.waitForLoad === true) {
         await waitForTabLoadState(params.tabId, {
           state: params.waitUntil || "load",
@@ -2261,7 +2296,9 @@ async function dispatch(method, params) {
           scopeId: normalizeScopeId(params.scopeId),
           debuggerSessionId: params.debuggerSessionId ?? null,
         });
-        return publicTab(await requireTab(params.tabId));
+        const settled = publicTab(await requireTab(params.tabId));
+        tabGuard.touchTab(params.tabId, settled.url);
+        return settled;
       }
       return updated;
     }
@@ -2332,6 +2369,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     );
     return true;
   }
+  if (typeof message?.type === "string" && message.type.startsWith("tabGuard.")) {
+    void tabGuard.handleMessage(message).then(
+      (result) => sendResponse({ ok: true, result }),
+      (error) => sendResponse({ ok: false, error: errorPayload(error, "tab_guard_error") }),
+    );
+    return true;
+  }
   if (message?.type === "instance.get" || message?.type === "instance.rename") {
     const pendingInstance = message.type === "instance.get"
       ? loadInstance()
@@ -2359,6 +2403,9 @@ chrome.tabs.onCreated.addListener((tab) => {
   emitBrowserEvent("tab.created", publicTab(tab));
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (typeof changeInfo?.url === "string") {
+    tabGuard.syncTabUrl(tabId, changeInfo.url);
+  }
   emitBrowserEvent("tab.updated", {
     tabId,
     changeInfo: {
@@ -2370,7 +2417,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   });
 });
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
-  createdTabIds.delete(tabId);
+  tabGuard.forgetTab(tabId);
   axEngine.clearTab(tabId);
   void cdpManager.detachTab(tabId, "tab_closed").catch(() => {});
   overlayController.handleTabRemoved(tabId);
@@ -2380,10 +2427,12 @@ chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
   emitBrowserEvent("tab.removed", { tabId, ...removeInfo });
 });
 chrome.tabs.onActivated.addListener((activeInfo) => {
+  if (Number.isInteger(activeInfo?.tabId)) tabGuard.touchTab(activeInfo.tabId);
   overlayController.handleTabActivated(activeInfo);
   emitBrowserEvent("tab.activated", activeInfo);
 });
 chrome.debugger?.onEvent?.addListener(handleDebuggerEvent);
 chrome.debugger?.onDetach?.addListener(handleDebuggerDetach);
 void overlayController.initialize({ attachTabListeners: false }).catch(() => {});
+tabGuard.start();
 connect();

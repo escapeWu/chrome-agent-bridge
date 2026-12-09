@@ -31,6 +31,27 @@
         <p class="hint">Agents pick a browser by this name or ID when several are connected.</p>
       </section>
 
+      <section class="token-card" aria-labelledby="tab-guard-heading">
+        <div class="section-title">
+          <h2 id="tab-guard-heading">Bridge tab cleanup</h2>
+          <span class="tag">Guard</span>
+        </div>
+        <label class="toggle-row" for="tab-guard-enabled">
+          <span>Auto-close idle bridge tabs</span>
+          <input id="tab-guard-enabled" type="checkbox" disabled>
+        </label>
+        <label class="field">
+          <span>Idle timeout</span>
+          <select id="tab-guard-ttl" disabled></select>
+        </label>
+        <label class="field">
+          <span>Max bridge tabs per profile</span>
+          <select id="tab-guard-max" disabled></select>
+        </label>
+        <p class="hint">Applies only to tabs created by Chrome Agent Bridge. Tabs with active debugger sessions and user-opened tabs are never auto-closed.</p>
+        <p id="tab-guard-notice" class="hint" aria-live="polite"></p>
+      </section>
+
       <section class="token-card" aria-labelledby="timezone-heading">
         <div class="section-title">
           <h2 id="timezone-heading">Time zone override</h2>

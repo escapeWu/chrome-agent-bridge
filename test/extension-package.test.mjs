@@ -30,6 +30,7 @@ test("release ZIP contains only the load-unpacked extension at archive root", as
   const packaged = new Set(entries);
   for (const required of [
     "timezone.js",
+    "tab-guard.js",
     ...TIMEZONE_FILES,
     "offscreen.html",
     "js-kernel-host.html",
